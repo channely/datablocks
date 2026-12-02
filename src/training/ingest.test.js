@@ -1,5 +1,8 @@
 // @vitest-environment node
-import { describe, expect, it } from "vitest";
+import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
+import { describe, expect, it, vi } from "vitest";
 import { getTrainingFormat, readTrainingFile } from "./ingest.js";
 
 async function collect(file) {
@@ -215,6 +218,94 @@ describe("training file ingestion", () => {
     const file = new File([`[${'{"text":"例子"},'.repeat(599)}{}]`], "rows.json");
     const controller = new AbortController();
     const reader = readTrainingFile(file, { signal: controller.signal });
+    expect((await reader.next()).value.rows).toHaveLength(256);
+    controller.abort();
+    await expect(reader.next()).rejects.toMatchObject({ name: "AbortError" });
+  });
+});
+
+describe("gzip JSONL training shards", () => {
+  const gzipFile = (text, name = "fictional.jsonl.gz") => new File([gzipSync(text)], name);
+
+  it("recognizes only named JSONL gzip aliases", () => {
+    for (const name of ["rows.JSONL.GZ", "rows.NDJSON.gz", "dolma-shape.json.gz"]) {
+      expect(getTrainingFormat(gzipFile("{}", name))).toBe("jsonl-gzip");
+    }
+    for (const name of ["rows.gz", "rows.gzip", "rows.zip"]) {
+      const mislabeled = new File(["{}"], name, { type: "application/x-ndjson" });
+      expect(() => getTrainingFormat(mislabeled)).toThrow("JSONL");
+    }
+  });
+
+  it("handles a leading BOM, uncompressed lines, strict UTF-8 and the record cap", async () => {
+    const source = Buffer.concat([
+      Buffer.from('\uFEFF{"id":"001","text":"第一行"}\r\nbroken\r\n'),
+      Buffer.from([255, 10]),
+      Buffer.from('{"large":"' + "x".repeat(2 ** 20) + '"}\n{"id":"002","text":"最终"}'),
+    ]);
+    const file = gzipFile(source, "fictional.ndjson.gz");
+    const result = await collect(file);
+    expect(result.rows).toEqual([
+      { line: 1, original: { id: "001", text: "第一行" } },
+      { line: 5, original: { id: "002", text: "最终" } },
+    ]);
+    expect(result.rejects).toMatchObject([
+      { line: 2, reason: expect.stringContaining("有效的 JSON"), sample: "broken" },
+      { line: 3, reason: expect.stringContaining("UTF-8"), sample: "" },
+      { line: 4, reason: expect.stringContaining("1 MiB"), sample: "" },
+    ]);
+    expect(result.batches.at(-1).bytesRead).toBe(file.size);
+  });
+
+  it("uses compressed bytes and yields bounded batches across compressed input slices", async () => {
+    const source = Array.from({ length: 600 }, (_, index) =>
+      JSON.stringify({ index, text: createHash("sha256").update(String(index)).digest("hex") }),
+    ).join("\n");
+    const file = gzipFile(source, "dolma-shape.json.gz");
+    expect(file.size).toBeGreaterThan(4 * 1024);
+    const result = await collect(file);
+    expect(result.batches.map(({ rows }) => rows.length)).toEqual([256, 256, 88]);
+    expect(result.rows[256]).toMatchObject({ line: 257, original: { index: 256 } });
+    const progress = result.batches.map(({ bytesRead }) => bytesRead);
+    expect(progress).toEqual(progress.toSorted((a, b) => a - b));
+    expect(progress[0]).toBeGreaterThan(0);
+    expect(progress.at(-1)).toBe(file.size);
+  });
+
+  it("rejects a top-level compressed JSON array before returning any records", async () => {
+    const file = gzipFile('\uFEFF \n[\n{"text":"虚构条目"}\n]\n', "ambiguous.json.gz");
+    await expect(collect(file)).rejects.toMatchObject({ code: "unsupported_gzip_json_array" });
+  });
+
+  it("fails with an explicit error for corrupted, truncated or non-gzip bytes", async () => {
+    const compressed = gzipSync('{"text":"虚构条目"}\n');
+    const corrupt = Buffer.from(compressed);
+    corrupt[corrupt.length - 8] ^= 1;
+    for (const bytes of [
+      corrupt,
+      compressed.subarray(0, compressed.length - 5),
+      Buffer.from("{}"),
+    ]) {
+      await expect(collect(new File([bytes], "broken.jsonl.gz"))).rejects.toMatchObject({
+        code: "invalid_gzip",
+      });
+    }
+  });
+
+  it("reports browsers lacking native gzip support", async () => {
+    vi.stubGlobal("DecompressionStream", undefined);
+    try {
+      await expect(collect(gzipFile("{}"))).rejects.toMatchObject({ code: "gzip_unavailable" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("honors cancellation after a decompressed import batch", async () => {
+    const controller = new AbortController();
+    const reader = readTrainingFile(gzipFile('{"text":"虚构条目"}\n'.repeat(600)), {
+      signal: controller.signal,
+    });
     expect((await reader.next()).value.rows).toHaveLength(256);
     controller.abort();
     await expect(reader.next()).rejects.toMatchObject({ name: "AbortError" });

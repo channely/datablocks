@@ -462,17 +462,18 @@ export function createTrainingEngine({ database } = {}) {
       const db = await getDb();
       let project = await load(projectId);
       if (!file || typeof file.stream !== "function" || typeof file.name !== "string") {
-        throw issue("invalid_file", "请选择要导入的 CSV、JSONL 或 JSON 数组文件。");
+        throw issue("invalid_file", "请选择要导入的 CSV、JSONL、JSONL.GZ 或 JSON 数组文件。");
       }
 
       const format = getTrainingFormat(file);
       const array = format === "json";
-      const digest = await fingerprint(file, signal, progress);
+      const legacyLineFormat = format === "csv" || format === "jsonl";
+      const digest = await fingerprint(file, signal, (step) => progress({ ...step, format }));
       checkAbort(signal);
       const previous = project.imports.find(
         (source) =>
           source.digest === digest &&
-          (source.format === format || (!array && source.format == null)),
+          (source.format === format || (legacyLineFormat && source.format == null)),
       );
       if (previous?.status === "complete") {
         const { digest: _digest, ...summary } = previous;
@@ -544,6 +545,7 @@ export function createTrainingEngine({ database } = {}) {
           imported = next;
           progress({
             phase: "import",
+            format,
             processed: batch.bytesRead,
             total: file.size,
             rows: imported.processed,

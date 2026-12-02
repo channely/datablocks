@@ -44,7 +44,7 @@ const FIELD_ALIASES = {
   user: ["prompt", "question", "instruction", "input", "问题", "指令", "输入"],
   assistant: ["response", "answer", "completion", "output", "回复", "回答", "输出"],
   system: ["system_prompt", "系统提示"],
-  messages: ["conversation", "对话", "消息"],
+  messages: ["conversation", "conversations", "对话", "消息"],
   text: ["content", "input", "prompt", "question", "文本", "内容", "输入", "问题"],
   label: ["category", "class", "target", "标签", "分类", "类别"],
   prompt: ["instruction", "input", "question", "提示", "指令", "问题"],
@@ -175,7 +175,17 @@ function checkInputLength(length, { minLength, maxLength }, issues) {
 }
 
 function readMessages(row, mapping, issues) {
-  const messages = getField(row, mapping.messages);
+  let messages = getField(row, mapping.messages);
+  if (
+    (messages == null || messages === "") &&
+    typeof mapping.messages === "string" &&
+    mapping.messages.trim().toLowerCase() === DEFAULT_MAPPING.messages
+  ) {
+    const alternate = Object.keys(row).find(
+      (field) => field.trim().toLowerCase() === "conversations",
+    );
+    messages = getField(row, alternate);
+  }
   if (messages != null && messages !== "") {
     if (typeof messages === "string") {
       try {
@@ -214,6 +224,36 @@ function hasToolCalls(message) {
   );
 }
 
+const SHAREGPT_ROLES = new Map([
+  ["human", "user"],
+  ["gpt", "assistant"],
+  ["system", "system"],
+]);
+
+const SFT_TOOL_ROLES = new Set([
+  "tool",
+  "tool_call",
+  "tool_calls",
+  "tool_response",
+  "tool_result",
+  "function",
+  "function_call",
+  "function_response",
+  "function_result",
+  "observation",
+]);
+
+export function hasUnsupportedSftToolMessages(issues) {
+  return (
+    Array.isArray(issues) &&
+    issues.some(
+      (issue) =>
+        typeof issue === "string" &&
+        /^第 [1-9][0-9]* 条消息包含工具调用，无法导出为纯文本对话。$/u.test(issue),
+    )
+  );
+}
+
 function processMessages({ messages, context }, recipe, redactions, issues) {
   if (!Array.isArray(messages) || messages.length === 0) {
     if (issues.length === 0) issues.push("对话需要包含至少一条消息。");
@@ -225,10 +265,30 @@ function processMessages({ messages, context }, recipe, redactions, issues) {
   const cleanedContext = typeof context === "string" ? cleanText(context, recipe, redactions) : "";
   const hasContext = Boolean(cleanedContext.trim());
 
+  let hasCanonicalTurns = false;
+  let hasShareGptTurns = false;
+  for (const message of messages) {
+    if (!message || typeof message !== "object") continue;
+    if (Object.hasOwn(message, "role") || Object.hasOwn(message, "content")) {
+      hasCanonicalTurns = true;
+    } else if (Object.hasOwn(message, "from") || Object.hasOwn(message, "value")) {
+      hasShareGptTurns = true;
+    }
+  }
+  if (hasCanonicalTurns && hasShareGptTurns) {
+    issues.push("同一对话的消息需要统一使用 role/content 或 from/value。");
+  }
+  const useShareGpt = hasShareGptTurns && !hasCanonicalTurns;
+
   let expected = "user";
   const cleaned = messages.map((message, index) => {
-    const role = typeof message?.role === "string" ? message.role : "";
-    const content = cleanText(message?.content, recipe, redactions);
+    const role = useShareGpt
+      ? (SHAREGPT_ROLES.get(message?.from) ?? "")
+      : typeof message?.role === "string"
+        ? message.role
+        : "";
+    const rawContent = useShareGpt ? message?.value : message?.content;
+    const content = cleanText(rawContent, recipe, redactions);
     const finalAssistant = role === "assistant" && index === messages.length - 1;
     if (!(role === "system" && index === 0)) {
       if (role !== expected) issues.push(`第 ${index + 1} 条消息应为 ${expected} 角色。`);
@@ -236,12 +296,15 @@ function processMessages({ messages, context }, recipe, redactions, issues) {
         expected = role === "user" ? "assistant" : "user";
       }
     }
-    if (typeof message?.content !== "string") {
+    if (typeof rawContent !== "string") {
       issues.push(`第 ${index + 1} 条消息的内容必须为文本。`);
     } else if (!finalAssistant && !content.trim()) {
       issues.push(`第 ${index + 1} 条消息的内容为空。`);
     }
-    if (hasToolCalls(message)) {
+    const sourceRole = useShareGpt ? message?.from : (message?.role ?? message?.from);
+    const isToolRole =
+      typeof sourceRole === "string" && SFT_TOOL_ROLES.has(sourceRole.trim().toLowerCase());
+    if (hasToolCalls(message) || isToolRole) {
       issues.push(`第 ${index + 1} 条消息包含工具调用，无法导出为纯文本对话。`);
     }
     const result = {

@@ -4,6 +4,7 @@ import {
   MISSING_PREFERENCE_CHOSEN_ISSUE,
   MISSING_PREFERENCE_REJECTED_ISSUE,
   defaultMapping,
+  hasUnsupportedSftToolMessages,
   hashString,
   processRow,
   validateValue,
@@ -258,6 +259,102 @@ describe("SFT records", () => {
   ])("rejects invalid roles, structure, and non-text content (%j)", (source) => {
     expect(processRow(source).value).toBeNull();
     expect(processRow(source).issues.length).toBeGreaterThan(0);
+  });
+});
+
+describe("ShareGPT text conversations", () => {
+  const conversations = [
+    { from: "system", value: "  工单助手  " },
+    { from: "human", value: " 联系 demo@example.test " },
+    { from: "gpt", value: " 已记录 ", weight: 0 },
+    { from: "human", value: " 后续步骤\r\n请列出 " },
+    { from: "gpt", value: " 打开虚构工作台 ", weight: 1 },
+  ];
+  const expected = [
+    { role: "system", content: "工单助手" },
+    { role: "user", content: "联系 [邮箱]" },
+    { role: "assistant", content: "已记录", weight: 0 },
+    { role: "user", content: "后续步骤\n请列出" },
+    { role: "assistant", content: "打开虚构工作台", weight: 1 },
+  ];
+
+  it("auto-maps the collection and normalizes ordered text turns and assistant weights", () => {
+    const mapping = defaultMapping("sft", ["record_id", "Conversations"]);
+    expect(mapping.messages).toBe("Conversations");
+    const array = processRow(
+      { Conversations: conversations },
+      { mapping, recipe: { redactEmail: true } },
+    );
+    const quoted = processRow(
+      { conversations: JSON.stringify(conversations) },
+      { recipe: { redactEmail: true } },
+    );
+    expect(array.value).toEqual({ messages: expected });
+    expect(quoted.value).toEqual(array.value);
+    expect(array.redactions).toEqual(redactionCounts({ email: 1 }));
+    expect(array.inputKey).toBe(processRow({ messages: expected }).inputKey);
+    expect(conversations[1].value).toBe(" 联系 demo@example.test ");
+  });
+
+  it("keeps canonical message precedence and uses the alias only for an absent canonical value", () => {
+    const mapping = defaultMapping("sft", ["conversations", "messages"]);
+    expect(mapping.messages).toBe("messages");
+    const original = [
+      { role: "user", content: "现成问题", from: "human", value: "旧元数据" },
+      { role: "assistant", content: "现成答案" },
+    ];
+    const canonical = processRow({ conversations, messages: original }, { mapping });
+    expect(canonical.input).toBe("现成问题");
+    expect(canonical.value.messages).toHaveLength(2);
+    const alternate = processRow({ conversations, messages: "" }, { mapping });
+    expect(alternate.value.messages).toHaveLength(5);
+    const invalidArray = processRow({ conversations, messages: [] }, { mapping });
+    expect(invalidArray.value).toBeNull();
+    const brokenSource = processRow({ conversations, messages: "[" }, { mapping });
+    expect(brokenSource.value).toBeNull();
+    expect(brokenSource.issues).toContain("对话列包含无法解析的 JSON。");
+  });
+
+  it("rejects mixed encodings and malformed ShareGPT roles or non-text values", () => {
+    const mixed = processRow({
+      conversations: [conversations[1], { role: "assistant", content: "答复" }],
+    });
+    expect(mixed.value).toBeNull();
+    expect(mixed.issues).toContain("同一对话的消息需要统一使用 role/content 或 from/value。");
+    const malformed = processRow({
+      conversations: [
+        { from: "Human", value: "严格角色" },
+        { from: "gpt", value: [{ text: "非文本载荷" }] },
+      ],
+    });
+    expect(malformed.value).toBeNull();
+    expect(hasUnsupportedSftToolMessages(malformed.issues)).toBe(false);
+  });
+
+  it.each(["function_call", "observation", "tool", "function_result"])(
+    "reports ShareGPT tool aliases to the tool guard (%s)",
+    (from) => {
+      const row = processRow({
+        conversations: [conversations[1], { from, value: "虚构工具数据" }],
+      });
+      expect(row.value).toBeNull();
+      expect(hasUnsupportedSftToolMessages(row.issues)).toBe(true);
+    },
+  );
+
+  it("preserves detection of native tool metadata through ShareGPT conversion", () => {
+    const toolReply = { from: "gpt", value: "虚构回复", tool_calls: [{ id: "example" }] };
+    const shareGpt = processRow({ conversations: [conversations[1], toolReply] });
+    const canonical = processRow({
+      messages: [
+        { role: "user", content: "查询" },
+        { role: "tool", content: "虚构工具数据" },
+      ],
+    });
+    expect(shareGpt.value).toBeNull();
+    expect(shareGpt.issues).toContain("第 2 条消息包含工具调用，无法导出为纯文本对话。");
+    expect(hasUnsupportedSftToolMessages(shareGpt.issues)).toBe(true);
+    expect(hasUnsupportedSftToolMessages(canonical.issues)).toBe(true);
   });
 });
 

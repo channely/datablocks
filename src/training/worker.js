@@ -489,7 +489,11 @@ export function createTrainingEngine({ database } = {}) {
               entry.canonical = row.ordinal;
               entry.output = row.outputHash;
             } else if (entry.output !== row.outputHash) {
-              entry.conflict = true;
+              // Most inputs have one output. Only conflicting inputs need a variant index.
+              entry.variants ??= new Map([[entry.output, entry.canonical]]);
+              if (!entry.variants.has(row.outputHash)) {
+                entry.variants.set(row.outputHash, row.ordinal);
+              }
             }
           }
           await writeRecords(db, "processed", rows);
@@ -504,12 +508,13 @@ export function createTrainingEngine({ database } = {}) {
             const entry = signatures.get(row.inputHash);
             row.splitGroup = groups.find(row.groupHash);
             if (entry && row.value) {
-              if (entry.conflict) {
-                row.status = "conflict";
-                row.issues = [...row.issues, "相同输入存在不同标注，需要人工确认。"];
-              } else if (entry.canonical !== row.ordinal) {
+              const canonical = entry.variants?.get(row.outputHash) ?? entry.canonical;
+              if (canonical !== row.ordinal) {
                 row.status = "duplicate";
                 row.issues = [...row.issues, "已保留相同输入与标注的首条记录。"];
+              } else if (entry.variants) {
+                row.status = "conflict";
+                row.issues = [...row.issues, "相同输入存在不同标注，需要人工确认。"];
               }
             }
             counts[row.status] += 1;

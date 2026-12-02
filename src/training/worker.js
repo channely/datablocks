@@ -2,6 +2,8 @@ import {
   DEFAULT_RECIPE,
   DEFAULT_RUBRIC,
   INVALID_SFT_CONTEXT_ISSUE,
+  MISSING_PREFERENCE_CHOSEN_ISSUE,
+  MISSING_PREFERENCE_REJECTED_ISSUE,
   defaultMapping,
   hashString,
   processRow,
@@ -49,6 +51,12 @@ function requireProject(project) {
 function requireCurrent(project) {
   if (!project.recipeVersion || project.dirty) {
     throw issue("stale_recipe", "请先运行当前清洗配方。");
+  }
+}
+
+function requireAiTemplate(project) {
+  if (project.template === "preference") {
+    throw issue("ai_unsupported_template", "偏好对由人工比较与审核。");
   }
 }
 
@@ -271,7 +279,10 @@ function initialProject(name, template) {
 }
 
 const pendingTargetIssue = (issue) =>
-  issue === "对话缺少最后一条助手回复。" || issue === "分类标签为空或不是文本。";
+  issue === "对话缺少最后一条助手回复。" ||
+  issue === "分类标签为空或不是文本。" ||
+  issue === MISSING_PREFERENCE_CHOSEN_ISSUE ||
+  issue === MISSING_PREFERENCE_REJECTED_ISSUE;
 
 function derive(raw, recipeSettings, version) {
   const parsed = processRow(raw.original, recipeSettings);
@@ -292,6 +303,7 @@ function derive(raw, recipeSettings, version) {
     draft: parsed.draft,
     input: parsed.input,
     target: parsed.target,
+    ...(parsed.rejectedText === undefined ? {} : { rejectedText: parsed.rejectedText }),
     status,
     issues: parsed.issues,
     redactions: parsed.redactions,
@@ -719,7 +731,7 @@ export function createTrainingEngine({ database } = {}) {
     outer: for await (const batch of scan(db, view, options)) {
       for (const row of batch) {
         const body = processed
-          ? [row.input, row.target, ...row.issues].join("\n")
+          ? [row.input, row.target, row.rejectedText, ...row.issues].join("\n")
           : JSON.stringify(row.original ?? [row.reason, row.sample]);
         if (status === "aiError" && view === "processed" && !row.aiError) continue;
         if (search && ![row.source, body].some((field) => field?.toLowerCase().includes(search))) {
@@ -758,6 +770,9 @@ export function createTrainingEngine({ database } = {}) {
             { field: "input", column: "", count: 0 },
             { field: "target", column: "", count: 0 },
           ];
+    if (view === "processed" && project.template === "preference") {
+      missing.push({ field: "rejectedText", column: "", count: 0 });
+    }
     const prefix = view === "raw" ? [projectId] : [projectId, project.recipeVersion];
     const profile = createTextProfile();
     let rows = 0;
@@ -846,6 +861,7 @@ export function createTrainingEngine({ database } = {}) {
         issues,
         input: parsed?.input ?? row.input,
         target: parsed?.target ?? row.target,
+        ...(parsed?.rejectedText === undefined ? {} : { rejectedText: parsed.rejectedText }),
         inputHash,
         invalidContextInputHash: unresolvedContext ? invalidContextInputHash : undefined,
         outputHash: parsed?.outputKey ? digestText(parsed.outputKey) : row.outputHash,
@@ -1098,9 +1114,18 @@ export function createTrainingEngine({ database } = {}) {
   async function selectAiRows({ projectId, rowIds, limit, startAfter, resumeJobId }) {
     const db = await getDb();
     const project = await load(projectId);
+    const selection = {
+      rows: [],
+      version: project.recipeVersion,
+      rubricVersion: project.rubricVersion,
+      rubric: project.rubric,
+      template: project.template,
+      allowedLabels: project.allowedLabels,
+    };
+    if (project.template === "preference") return selection;
     requireCurrent(project);
     const count = asCount(limit, 20, ROW_LIMIT);
-    const rows = [];
+    const { rows } = selection;
     const options = settings(project);
     const safeOptions = {
       ...options,
@@ -1156,20 +1181,14 @@ export function createTrainingEngine({ database } = {}) {
         }
       }
     }
-    return {
-      rows,
-      version: project.recipeVersion,
-      rubricVersion: project.rubricVersion,
-      rubric: project.rubric,
-      template: project.template,
-      allowedLabels: project.allowedLabels,
-    };
+    return selection;
   }
 
   async function startAiJob({ projectId, model, rows, rowIds, resumeJobId }) {
     return withProject(projectId, async () => {
       const db = await getDb();
       const project = await load(projectId);
+      requireAiTemplate(project);
       requireCurrent(project);
       const requested =
         rows?.slice(0, ROW_LIMIT) ?? (rowIds ?? []).slice(0, ROW_LIMIT).map((id) => ({ id }));
@@ -1280,6 +1299,7 @@ export function createTrainingEngine({ database } = {}) {
     return withProject(projectId, async () => {
       const db = await getDb();
       const project = await load(projectId);
+      requireAiTemplate(project);
       const ordinal = asOrdinal(rowId);
       const row = await getRecord(db, "processed", [projectId, project.recipeVersion, ordinal]);
       const job = jobId ? await getRecord(db, "aiJobs", [projectId, jobId]) : null;
@@ -1468,8 +1488,8 @@ export function createTrainingEngine({ database } = {}) {
       return all.map(publicProject).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     },
     async createProject({ name, template }) {
-      if (template !== "sft" && template !== "classification") {
-        throw issue("invalid_template", "请选择 SFT 对话或文本分类模板。");
+      if (!["sft", "classification", "preference"].includes(template)) {
+        throw issue("invalid_template", "请选择 SFT 对话、文本分类或偏好对模板。");
       }
       if (typeof name !== "string" || !name.trim()) {
         throw issue("invalid_name", "请输入项目名称。");

@@ -1,5 +1,10 @@
 const MAX_TRACKED_LABELS = 100;
 const MAX_TRACKED_LABEL_LENGTH = 256;
+const PROFILE_FIELDS = {
+  sft: ["user", "context", "assistant", "system", "messages", "group"],
+  classification: ["text", "label", "group"],
+  preference: ["prompt", "chosen", "rejected", "group"],
+};
 
 export function createTextProfile() {
   return {
@@ -16,7 +21,13 @@ export function addToTextProfile(profile, row, template) {
   const bucket =
     length <= 128 ? "short" : length <= 512 ? "medium" : length <= 2048 ? "long" : "extraLong";
   profile.length[bucket] += 1;
-  if (!row.input.trim() || !row.target.trim()) profile.empty += 1;
+  if (
+    !row.input.trim() ||
+    !row.target.trim() ||
+    (template === "preference" && !row.rejectedText?.trim())
+  ) {
+    profile.empty += 1;
+  }
   profile.redactions.email += row.redactions.email;
   profile.redactions.phone += row.redactions.phone;
   if (template !== "classification" || !row.target) return;
@@ -41,10 +52,7 @@ export function orderedLabels(profile) {
 }
 
 export function mappedFields(project, mapping) {
-  const fields =
-    project.template === "classification"
-      ? ["text", "label", "group"]
-      : ["user", "context", "assistant", "system", "messages", "group"];
+  const fields = PROFILE_FIELDS[project.template] ?? PROFILE_FIELDS.sft;
   const mapped = fields
     .filter((field) => typeof mapping[field] === "string" && mapping[field])
     .map((field) => ({ field, column: mapping[field], count: 0 }));

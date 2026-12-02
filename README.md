@@ -10,8 +10,9 @@ A node-based editor for data processing, geo analysis, and visualization — in 
 ## Training data workbench
 
 Open **Training** from the canvas header to import, clean, review, and export Chinese or English
-text training data. The workbench supports UTF-8 CSV, JSONL, and top-level JSON arrays, text SFT and single-label
-classification, source-grouped validation splits, and SHA-256 delivery manifests.
+text training data. The workbench supports UTF-8 CSV, JSONL, and top-level JSON arrays, and handles
+text SFT, single-label classification, and single-turn DPO preference pairs. It groups source
+records for validation splits and creates SHA-256 delivery manifests.
 
 Projects are stored in the current browser. Run the dedicated training build for customer data
 and optional Alibaba Bailian annotation. Keeping it on a separate origin isolates its data from

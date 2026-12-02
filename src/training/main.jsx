@@ -53,6 +53,12 @@ function request(action, payload = {}, onProgress) {
 }
 
 const call = (action, payload) => request(action, payload).result;
+const templateLabels = {
+  sft: "文本 SFT 对话",
+  classification: "单标签文本分类",
+  preference: "DPO 偏好对",
+};
+
 const stages = [
   {
     id: "prep",
@@ -87,9 +93,11 @@ const stages = [
 ];
 
 function StageNav({ active, project, navigate }) {
+  const visibleStages =
+    project?.template === "preference" ? stages.filter(({ id }) => id !== "ai") : stages;
   return (
     <nav className="tw-navigation" aria-label="工作流程">
-      {stages.map(({ id, label, icon: Icon }, index) => (
+      {visibleStages.map(({ id, label, icon: Icon }, index) => (
         <button
           key={id}
           className={active === id && project ? "tw-nav-active" : ""}
@@ -136,8 +144,11 @@ function CreateForm({ onCreate, disabled }) {
           value={template}
           onChange={(e) => setTemplate(e.target.value)}
         >
-          <option value="sft">文本 SFT 对话</option>
-          <option value="classification">单标签文本分类</option>
+          {Object.entries(templateLabels).map(([id, label]) => (
+            <option key={id} value={id}>
+              {label}
+            </option>
+          ))}
         </select>
       </label>
       <button
@@ -389,7 +400,8 @@ function Workspace() {
   }
 
   const stageData = stages.find((item) => item.id === stage);
-  const templateName = project?.template === "classification" ? "单标签分类" : "文本 SFT";
+  const templateName = templateLabels[project?.template];
+  const preference = project?.template === "preference";
   return (
     <div className="tw-app">
       <aside className="tw-sidebar">
@@ -519,7 +531,11 @@ function Workspace() {
                     {templateName} <span>·</span> {project.name}
                   </div>
                   <h1>{stageData.label}</h1>
-                  <p>{stageData.summary}</p>
+                  <p>
+                    {preference && stage === "review"
+                      ? "比较两条回答、确认偏好方向，再审核通过。"
+                      : stageData.summary}
+                  </p>
                 </div>
                 <span className="tw-chip">配方 v{project.recipeVersion || 0}</span>
               </div>
@@ -541,17 +557,19 @@ function Workspace() {
               {stage === "quality" && (
                 <Quality key={project.id} project={project} call={call} refresh={refresh} />
               )}
-              <div hidden={stage !== "ai"}>
-                <AiPanel
-                  key={project.id}
-                  project={project}
-                  call={call}
-                  refresh={refresh}
-                  onReview={() => navigate("review")}
-                  gateway={gateway}
-                  active={stage === "ai"}
-                />
-              </div>
+              {!preference && (
+                <div hidden={stage !== "ai"}>
+                  <AiPanel
+                    key={project.id}
+                    project={project}
+                    call={call}
+                    refresh={refresh}
+                    onReview={() => navigate("review")}
+                    gateway={gateway}
+                    active={stage === "ai"}
+                  />
+                </div>
+              )}
               {stage === "export" && (
                 <ExportPanel key={project.id} project={project} call={call} refresh={refresh} />
               )}

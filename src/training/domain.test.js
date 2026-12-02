@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   INVALID_SFT_CONTEXT_ISSUE,
+  MISSING_PREFERENCE_CHOSEN_ISSUE,
+  MISSING_PREFERENCE_REJECTED_ISSUE,
   defaultMapping,
   hashString,
   processRow,
@@ -254,6 +256,134 @@ describe("SFT records", () => {
   ])("rejects invalid roles, structure, and non-text content (%j)", (source) => {
     expect(processRow(source).value).toBeNull();
     expect(processRow(source).issues.length).toBeGreaterThan(0);
+  });
+});
+
+describe("single-turn preference records", () => {
+  const options = { template: "preference" };
+  const user = (content) => ({ role: "user", content });
+  const assistant = (content) => ({ role: "assistant", content });
+
+  it("maps explicit preference columns and makes canonical TRL conversational rows", () => {
+    expect(defaultMapping("sft")).not.toHaveProperty("chosen");
+    expect(defaultMapping("classification")).not.toHaveProperty("rejected");
+    const source = {
+      Instruction: "  如何查虚构工单？  ",
+      Preferred_Response: "打开工单列表并按编号查询。",
+      Rejected_Response: "请查看系统。",
+      来源: "001",
+    };
+    const mapping = defaultMapping("preference", Object.keys(source));
+    expect(mapping).toMatchObject({
+      prompt: "Instruction",
+      chosen: "Preferred_Response",
+      rejected: "Rejected_Response",
+      group: "来源",
+    });
+    const result = processRow(source, { ...options, mapping });
+    expect(result.value).toEqual({
+      prompt: [user("如何查虚构工单？")],
+      chosen: [assistant(source.Preferred_Response)],
+      rejected: [assistant(source.Rejected_Response)],
+    });
+    expect(result.target).toBe(source.Preferred_Response);
+    expect(result.rejectedText).toBe(source.Rejected_Response);
+    expect(result.groupKey).toBe('["source","001"]');
+    expect(validateValue(result.value, options).value).toEqual(result.value);
+  });
+
+  it("strips verified user prefixes and counts redactions only in the canonical messages", () => {
+    const prompt = "  cafe\u0301\r\n发送到 demo@example.test  ";
+    const repeated = "café\n发送到 demo@example.test";
+    const result = processRow(
+      {
+        prompt: [user(prompt)],
+        chosen: [user(repeated), assistant("优选答案 demo@example.test")],
+        rejected: [user(repeated), assistant("对照答案")],
+      },
+      { ...options, recipe: { redactEmail: true } },
+    );
+    expect(result.value).toEqual({
+      prompt: [user("café\n发送到 [邮箱]")],
+      chosen: [assistant("优选答案 [邮箱]")],
+      rejected: [assistant("对照答案")],
+    });
+    expect(result.redactions).toEqual({ email: 2, phone: 0 });
+  });
+
+  it("leaves a mismatched branch blank even if its prompt becomes equal after masking", () => {
+    const result = processRow(
+      {
+        prompt: "使用 first@example.test",
+        chosen: "正确答案",
+        rejected: [user("使用 second@example.test"), assistant("未校验答案")],
+      },
+      { ...options, recipe: { redactEmail: true } },
+    );
+    expect(result.value).toBeNull();
+    expect(result.issues).toEqual(["对照分支的用户消息与偏好提示不一致。"]);
+    expect(result.draft).toEqual({
+      prompt: [user("使用 [邮箱]")],
+      chosen: [assistant("正确答案")],
+      rejected: [assistant("")],
+    });
+    expect(result.redactions).toEqual({ email: 1, phone: 0 });
+    const reviewed = validateValue(
+      { ...result.draft, rejected: [assistant("更换后的答案")] },
+      options,
+    );
+    expect(reviewed.value.rejected).toEqual([assistant("更换后的答案")]);
+  });
+
+  it.each([
+    [user("问题"), assistant("答复"), user("追问"), assistant("答复")],
+    [user("错误角色")],
+    [{ ...assistant("工具答复"), tool_calls: [{ id: "example" }] }],
+    [{ role: "assistant", content: [{ type: "image" }] }],
+  ])(
+    "rejects an unsupported answer without surfacing its contents in the draft (%j)",
+    (...chosen) => {
+      const result = processRow({ prompt: "问题", chosen, rejected: "对照答案" }, options);
+      expect(result.value).toBeNull();
+      expect(result.target).toBe("");
+      expect(result.draft.chosen).toEqual([assistant("")]);
+      expect(result.issues).toEqual(["优选分支需要文本、单条助手消息或一组用户与助手消息。"]);
+    },
+  );
+
+  it("requires a single user prompt and nonblank, distinct answers", () => {
+    const missing = processRow({ prompt: "问题", chosen: " \n ", rejected: null }, options);
+    expect(missing.value).toBeNull();
+    expect(missing.issues).toEqual([
+      MISSING_PREFERENCE_CHOSEN_ISSUE,
+      MISSING_PREFERENCE_REJECTED_ISSUE,
+    ]);
+    const invalidPrompt = processRow(
+      { prompt: [assistant("错误角色")], chosen: "甲", rejected: "乙" },
+      options,
+    );
+    expect(invalidPrompt.value).toBeNull();
+    expect(invalidPrompt.input).toBe("");
+    expect(invalidPrompt.issues).toEqual(["偏好提示仅支持文本或一条用户消息。"]);
+    const equal = processRow({ prompt: "问题", chosen: " cafe\u0301 ", rejected: "café" }, options);
+    expect(equal.value).toBeNull();
+    expect(equal.issues).toEqual(["优选与对照答案在清洗后相同。"]);
+  });
+
+  it("uses ordered pair signatures and measures the cleaned prompt length", () => {
+    const original = processRow({ prompt: "  🙂  ", chosen: "甲", rejected: "乙" }, options);
+    const reversed = processRow(
+      { prompt: [user("🙂")], chosen: [assistant("乙")], rejected: "甲" },
+      options,
+    );
+    expect(original.inputKey).toBe(reversed.inputKey);
+    expect(original.outputKey).not.toBe(reversed.outputKey);
+    const long = processRow(
+      { prompt: "  🙂  ", chosen: "甲", rejected: "乙" },
+      { ...options, recipe: { maxLength: 1 } },
+    );
+    expect(long.value).toBeNull();
+    expect(long.issues).toEqual(["清洗后输入长度为 2，超过上限 1。"]);
   });
 });
 

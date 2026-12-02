@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   ArrowDownToLine,
+  ArrowLeftRight,
   ArrowRight,
   ChartNoAxesColumn,
   Check,
@@ -36,6 +37,10 @@ const mappingLabels = {
   messages: "多轮 messages",
   text: "文本",
   label: "标签",
+  prompt: "提示词",
+  chosen: "首选答案",
+  rejected: "对照答案",
+  rejectedText: "对照答案",
 };
 const importStatus = {
   complete: "已完成",
@@ -138,6 +143,8 @@ function sourcePosition({ recordNumber, line, ordinal }) {
 }
 
 function DataTable({ data, view, columns, onSelect, selectedId, template }) {
+  const preference = template === "preference";
+  const processedColumns = preference ? 5 : 4;
   return (
     <>
       {feedback(data.error)}
@@ -155,8 +162,11 @@ function DataTable({ data, view, columns, onSelect, selectedId, template }) {
               ) : view === "processed" ? (
                 <>
                   <th scope="col">状态</th>
-                  <th scope="col">文本</th>
-                  <th scope="col">{template === "classification" ? "标签" : "参考答案"}</th>
+                  <th scope="col">{preference ? "提示词" : "文本"}</th>
+                  <th scope="col">
+                    {preference ? "首选答案" : template === "classification" ? "标签" : "参考答案"}
+                  </th>
+                  {preference && <th scope="col">对照答案</th>}
                 </>
               ) : columns.length > 0 ? (
                 columns.map((column) => (
@@ -207,6 +217,7 @@ function DataTable({ data, view, columns, onSelect, selectedId, template }) {
                     </td>
                     <td>{previewText(row.input)}</td>
                     <td>{previewText(row.target)}</td>
+                    {preference && <td>{previewText(row.rejectedText)}</td>}
                   </>
                 ) : columns.length > 0 ? (
                   columns.map((column) => (
@@ -220,7 +231,11 @@ function DataTable({ data, view, columns, onSelect, selectedId, template }) {
             {!data.rows.length && (
               <tr>
                 <td
-                  colSpan={Math.max(2, columns.length + 1, view === "raw" ? 2 : 4)}
+                  colSpan={Math.max(
+                    2,
+                    columns.length + 1,
+                    view === "raw" ? 2 : view === "rejected" ? 4 : processedColumns,
+                  )}
                   className="tw-table-empty"
                 >
                   {data.loading ? "正在读取记录…" : "没有符合条件的记录。"}
@@ -449,9 +464,12 @@ export function Preparation({ project, call, busy, onImport, onApply, onReview, 
   const recipe = recipeDraft || project.recipe || DEFAULT_RECIPE;
   const columns = project.columns || [];
   const classification = project.template === "classification";
+  const preference = project.template === "preference";
   const mappingKeys = classification
     ? ["text", "label", "group"]
-    : ["user", "context", "assistant", "system", "group", "messages"];
+    : preference
+      ? ["prompt", "chosen", "rejected", "group"]
+      : ["user", "context", "assistant", "system", "group", "messages"];
   const data = useRows(call, project, view, "", "", importVersion);
   const rowsImported = (project.rawCount || 0) + (project.rejectedCount || 0);
   const imports = project.imports || [];
@@ -564,8 +582,10 @@ export function Preparation({ project, call, busy, onImport, onApply, onReview, 
           </div>
           <p className="tw-muted">
             来源组关联同一工单或文档的记录。
-            {!classification &&
-              "参考上下文附加到用户输入末尾。多轮 messages 有值时优先使用完整对话。"}
+            {preference
+              ? "为同一提示词映射两条不同的答案，审核时可交换偏好顺序。"
+              : !classification &&
+                "参考上下文附加到用户输入末尾。多轮 messages 有值时优先使用完整对话。"}
           </p>
         </section>
       </div>
@@ -716,8 +736,15 @@ export function Preparation({ project, call, busy, onImport, onApply, onReview, 
   );
 }
 
-function editedValue(template, row, target) {
+function editedValue(template, row, target, rejectedTarget) {
   if (template === "classification") return { text: row.input, label: target };
+  if (template === "preference") {
+    return {
+      prompt: [{ role: "user", content: row.input }],
+      chosen: [{ role: "assistant", content: target }],
+      rejected: [{ role: "assistant", content: rejectedTarget }],
+    };
+  }
   const source = row.value?.messages || row.draft?.messages || [];
   const messages = source.map((message) => ({ ...message }));
   if (messages.at(-1)?.role === "assistant") messages[messages.length - 1].content = target;
@@ -727,7 +754,12 @@ function editedValue(template, row, target) {
 
 function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
   const [target, setTarget] = useState(row.target || "");
+  const [rejectedTarget, setRejectedTarget] = useState(row.rejectedText || "");
   const [note, setNote] = useState("");
+  const preference = template === "preference";
+  const preferred = target.trim();
+  const counterpart = rejectedTarget.trim();
+  const equalPair = preference && Boolean(preferred) && preferred === counterpart;
   const suggestion = row.suggestion?.suggestion || row.suggestion;
   const suggestionValue = suggestion?.answer || suggestion?.label;
   const suggestionIsCurrent =
@@ -736,20 +768,22 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
   const canApprove =
     !busy &&
     !invalidContext &&
-    Boolean(target.trim()) &&
+    Boolean(preferred) &&
+    (!preference || (Boolean(counterpart) && !equalPair)) &&
     Boolean(row.input) &&
     row.status !== "duplicate";
-  const review = (decision) => submit(row, decision, editedValue(template, row, target), note);
+  const review = (decision) =>
+    submit(row, decision, editedValue(template, row, target, rejectedTarget), note);
   useEffect(() => {
     const onKey = (event) => {
       if (!event.ctrlKey && !event.metaKey) return;
       if (!canApprove || event.key !== "Enter") return;
       event.preventDefault();
-      submit(row, "approved", editedValue(template, row, target), note);
+      submit(row, "approved", editedValue(template, row, target, rejectedTarget), note);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [canApprove, note, row, submit, target, template]);
+  }, [canApprove, note, rejectedTarget, row, submit, target, template]);
 
   return (
     <section className="tw-panel tw-detail tw-stack" aria-label="样本审核">
@@ -759,7 +793,7 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
         <Badge status={row.status} />
       </div>
       <div>
-        <h3>清洗后的输入</h3>
+        <h3>{preference ? "清洗后的提示词" : "清洗后的输入"}</h3>
         <p className="tw-record-text">{row.input || "缺少可用文本"}</p>
       </div>
       <details className="tw-details">
@@ -774,7 +808,7 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
       </details>
       {row.issues?.length > 0 && <p className="tw-alert">{row.issues.join("、")}</p>}
       {invalidContext && <p className="tw-muted">请更正源数据，使用文本上下文重新清洗后再审核。</p>}
-      {suggestionValue && (
+      {!preference && suggestionValue && (
         <div className="tw-suggestion" data-testid="training-ai-suggestion">
           <h3>{suggestionIsCurrent ? "百炼建议" : "历史百炼建议"}</h3>
           <p>{suggestionValue}</p>
@@ -790,23 +824,69 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
           </button>
         </div>
       )}
-      <label className="tw-field">
-        <span>{template === "classification" ? "验收标签" : "验收参考答案"}</span>
-        {template === "classification" ? (
-          <input
-            data-testid="training-target"
-            value={target}
-            onChange={(event) => setTarget(event.target.value)}
-          />
-        ) : (
-          <textarea
-            data-testid="training-target"
-            value={target}
-            onChange={(event) => setTarget(event.target.value)}
-            rows={5}
-          />
-        )}
-      </label>
+      {preference ? (
+        <div className="tw-stack" role="group" aria-label="偏好答案对">
+          <div className="tw-preference-pair">
+            <label className="tw-field">
+              <span>首选答案</span>
+              <textarea
+                data-testid="training-target"
+                value={target}
+                onChange={(event) => setTarget(event.target.value)}
+                rows={6}
+                disabled={busy}
+              />
+            </label>
+            <label className="tw-field">
+              <span>对照答案</span>
+              <textarea
+                data-testid="training-rejected-target"
+                value={rejectedTarget}
+                onChange={(event) => setRejectedTarget(event.target.value)}
+                rows={6}
+                disabled={busy}
+              />
+            </label>
+          </div>
+          <div className="tw-toolbar">
+            <button
+              className="tw-button"
+              data-testid="training-swap-pair"
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setTarget(rejectedTarget);
+                setRejectedTarget(target);
+              }}
+            >
+              <ArrowLeftRight size={16} aria-hidden="true" /> 交换首选与对照
+            </button>
+            {equalPair && (
+              <span className="tw-muted" role="status">
+                两条答案必须不同。
+              </span>
+            )}
+          </div>
+        </div>
+      ) : (
+        <label className="tw-field">
+          <span>{template === "classification" ? "验收标签" : "验收参考答案"}</span>
+          {template === "classification" ? (
+            <input
+              data-testid="training-target"
+              value={target}
+              onChange={(event) => setTarget(event.target.value)}
+            />
+          ) : (
+            <textarea
+              data-testid="training-target"
+              value={target}
+              onChange={(event) => setTarget(event.target.value)}
+              rows={5}
+            />
+          )}
+        </label>
+      )}
       <label className="tw-field">
         <span>备注</span>
         <input
@@ -852,6 +932,7 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
 }
 
 export function Review({ project, call, refresh }) {
+  const preference = project.template === "preference";
   const [status, setStatus] = useState("pending");
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState(null);
@@ -864,7 +945,14 @@ export function Review({ project, call, refresh }) {
     setBusy(true);
     setError("");
     try {
-      await call("reviewRow", { projectId: project.id, rowId: record.id, decision, value, reason });
+      await call("reviewRow", {
+        projectId: project.id,
+        rowId: record.id,
+        decision,
+        value,
+        reason,
+        ...(preference ? { revision: record.revision, version: record.version } : {}),
+      });
       const index = data.rows.findIndex((item) => item.id === record.id);
       const following = data.rows[index + 1] || data.rows[index - 1];
       await refresh();
@@ -880,7 +968,7 @@ export function Review({ project, call, refresh }) {
     <div className="tw-stack">
       <Metrics project={project} />
       {project.dirty && <p className="tw-alert">请先返回准备阶段，应用当前清洗配方。</p>}
-      <div className="tw-grid tw-review-grid">
+      <div className={"tw-grid tw-review-grid" + (preference ? " tw-preference-review" : "")}>
         <section className="tw-panel tw-panel-table">
           <div className="tw-panel-head">
             <div className="tw-panel-title">
@@ -943,7 +1031,11 @@ export function Review({ project, call, refresh }) {
           <section className="tw-panel tw-empty-panel">
             <CircleHelp size={26} />
             <h2>选择一条待审记录</h2>
-            <p className="tw-muted">查看原始字段、清洗结果和可用的百炼建议。</p>
+            <p className="tw-muted">
+              {preference
+                ? "对照原始记录，核对两条答案的偏好顺序。"
+                : "查看原始字段、清洗结果和可用的百炼建议。"}
+            </p>
           </section>
         )}
       </div>
@@ -990,7 +1082,9 @@ export function Quality({ project, call, refresh }) {
     setError("");
     setBusy(true);
     try {
-      setSample(await call("getSample", { projectId: project.id, seed, limit, stratify }));
+      const sampled = await call("getSample", { projectId: project.id, seed, limit, stratify });
+      await refresh(project.id);
+      setSample(sampled);
     } catch (failure) {
       setError(failure.message);
     } finally {
@@ -1036,6 +1130,7 @@ export function Quality({ project, call, refresh }) {
   }
 
   const approved = project.counts?.approved || 0;
+  const preference = project.template === "preference";
   const reviewed = summary.pass + summary.fail;
   const qualityRate = reviewed ? fmt(Math.round((summary.pass * 100) / reviewed)) + "%" : "—";
   const throughput = minutes > 0 ? fmt(Math.round((approved * 60) / minutes)) : "—";
@@ -1106,7 +1201,20 @@ export function Quality({ project, call, refresh }) {
           <article className="tw-qa-row" key={row.id}>
             <div>
               <strong>{previewText(row.input)}</strong>
-              <p>{previewText(row.target)}</p>
+              {preference ? (
+                <div className="tw-preference-pair tw-qa-pair">
+                  <div>
+                    <h3>首选答案</h3>
+                    <p data-testid="training-qa-chosen">{row.target}</p>
+                  </div>
+                  <div>
+                    <h3>对照答案</h3>
+                    <p data-testid="training-qa-rejected">{row.rejectedText}</p>
+                  </div>
+                </div>
+              ) : (
+                <p>{previewText(row.target)}</p>
+              )}
               <small>
                 {row.qa ? (row.qa.decision === "pass" ? "已记录通过" : "已记录返工") : "待复核"}
               </small>
@@ -1161,7 +1269,7 @@ export function Quality({ project, call, refresh }) {
           </button>
         </div>
         <p className="tw-subtle">
-          每小时通过 {throughput} 条 · 百炼已记录 {fmt(tokens)} Token
+          每小时通过 {throughput} 条{!preference && ` · 百炼已记录 ${fmt(tokens)} Token`}
         </p>
       </section>
     </div>

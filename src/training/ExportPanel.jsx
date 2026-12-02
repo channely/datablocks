@@ -5,6 +5,18 @@ const SPLITS = [
   { key: "train", label: "训练集" },
   { key: "validation", label: "验证集" },
 ];
+const HOLDOUT_MAX_BYTES = 5 * 1024 * 1024;
+const HOLDOUT_ERRORS = new Set([
+  "empty_holdout",
+  "holdout_too_large",
+  "holdout_too_many_rows",
+  "invalid_holdout_format",
+  "invalid_holdout_row",
+  "invalid_holdout_utf8",
+  "unsupported_holdout_template",
+]);
+const invalidHoldouts = new WeakMap();
+const formatCount = (count) => count.toLocaleString("zh-CN");
 
 function integer(value, fallback, minimum, maximum) {
   const parsed = value.trim() ? Number(value) : fallback;
@@ -20,7 +32,13 @@ function matchesSplit(info, settings) {
   );
 }
 
-export default function ExportPanel({ project, call, refresh }) {
+export default function ExportPanel({
+  project,
+  call,
+  refresh,
+  holdoutFile = null,
+  onHoldoutChange,
+}) {
   const [seed, setSeed] = useState("42");
   const [percent, setPercent] = useState("10");
   const [sharded, setSharded] = useState(false);
@@ -38,37 +56,106 @@ export default function ExportPanel({ project, call, refresh }) {
   const visible =
     batch?.info.project.id === projectId &&
     batch.info.project.snapshot === project.snapshot &&
+    batch.holdoutFile === holdoutFile &&
     matchesSplit(batch.info, settings)
       ? batch
       : null;
+  const holdoutError =
+    holdoutFile &&
+    (holdoutFile.size > HOLDOUT_MAX_BYTES
+      ? "外部评测集超过 5 MiB 上限。"
+      : invalidHoldouts.get(holdoutFile));
+  const holdout = visible?.info.holdout;
+  const emptyAfterHoldout = Boolean(
+    holdout && !visible.info.split.train && !visible.info.split.validation,
+  );
+  const canDownload = ready && !holdoutError && !emptyAfterHoldout && !operation;
   const manifestReady =
     visible &&
+    !holdoutError &&
     SPLITS.every(({ key }) => visible.info.split[key] === 0 || visible.results[key]?.next === null);
 
   useEffect(() => () => activeRef.current?.abort(), [projectId]);
 
-  async function downloadSplit(split, label, direct = false) {
+  function changeHoldout(file) {
+    if (activeRef.current) return;
+    onHoldoutChange(file);
+    setBatch(null);
+    setNotice("");
+  }
+
+  function matchingResults(info) {
+    const previous = visible?.info;
+    return previous &&
+      previous.holdout?.sha256 === info.holdout?.sha256 &&
+      previous.holdout?.policy === info.holdout?.policy &&
+      previous.split.policy === info.split.policy &&
+      SPLITS.every(({ key }) => previous.split[key] === info.split[key])
+      ? visible.results
+      : {};
+  }
+
+  async function prepareExport(signal) {
+    signal.throwIfAborted();
+    if (visible?.info.snapshot) return visible.info;
+    const info = await call("exportInfo", {
+      projectId,
+      ...settings,
+      ...(holdoutFile ? { holdoutFile } : {}),
+    });
+    signal.throwIfAborted();
+    if (info.project.snapshot !== project.snapshot) {
+      throw Object.assign(new Error("项目已更新，请重新生成导出。"), { code: "stale_export" });
+    }
+    if (holdoutFile && !info.holdout) {
+      throw Object.assign(new Error("未能确认外部评测集的排除结果。"), {
+        code: "invalid_holdout_format",
+      });
+    }
+    setBatch({ info, holdoutFile, results: matchingResults(info) });
+    return info;
+  }
+
+  async function runOperation(label, action, checking = false) {
     if (activeRef.current) return;
     const controller = new AbortController();
     activeRef.current = controller;
-    setOperation({ label, rows: 0, total: null });
+    setOperation({ label, rows: 0, total: null, checking });
     setNotice("");
 
     try {
+      await action(controller.signal);
+    } catch (error) {
+      if (controller.signal.aborted || error.name === "AbortError")
+        setNotice(checking ? "已取消核对。" : "已取消导出。");
+      else if (holdoutFile && HOLDOUT_ERRORS.has(error.code)) {
+        invalidHoldouts.set(holdoutFile, error.message);
+        setBatch(null);
+      } else {
+        setNotice(error.message);
+        if (error.code === "stale_export" || error.code === "stale_recipe") {
+          setBatch((previous) =>
+            previous ? { ...previous, info: { ...previous.info, snapshot: null } } : null,
+          );
+          Promise.resolve(refresh?.()).catch(() => {});
+        }
+      }
+    } finally {
+      activeRef.current = null;
+      setOperation(null);
+    }
+  }
+
+  function downloadSplit(split, label, direct = false) {
+    if (!canDownload || (direct && holdoutFile && !visible?.info.snapshot)) return;
+    return runOperation(label, async (signal) => {
       const name = exportName(project, split, "jsonl", settings);
       const handle = direct ? await chooseExportFile(name) : null;
-      controller.signal.throwIfAborted();
-      const info = visible?.info.snapshot
-        ? visible.info
-        : await call("exportInfo", { projectId, ...settings });
-      controller.signal.throwIfAborted();
-      if (info.project.snapshot !== project.snapshot) {
-        throw Object.assign(new Error("项目已更新，请重新生成导出。"), { code: "stale_export" });
-      }
-      const previousBatch =
-        visible?.info.project.snapshot === info.project.snapshot ? visible : null;
+      const info = await prepareExport(signal);
+      if (info.holdout && !info.split.train && !info.split.validation) return;
+      const previousResults = matchingResults(info);
       const useShard = sharded && !direct;
-      const saved = previousBatch?.results[split];
+      const saved = previousResults[split];
       const resume = useShard && saved?.next != null;
       const previousFiles = resume ? saved.files : [];
       const part = String(previousFiles.length + 1).padStart(3, "0");
@@ -84,31 +171,18 @@ export default function ExportPanel({ project, call, refresh }) {
         shard: useShard,
         after: resume ? saved.next : 0,
         previousRows: previousFiles.reduce((count, item) => count + item.rows, 0),
-        signal: controller.signal,
+        signal,
         onProgress: (rows) => setOperation({ label, rows, total: info.split[split] }),
       });
       setBatch({
         info,
+        holdoutFile,
         results: {
-          ...previousBatch?.results,
+          ...previousResults,
           [split]: { files: [...previousFiles, receipt], next },
         },
       });
-    } catch (error) {
-      if (error.name === "AbortError") setNotice("已取消导出。");
-      else {
-        setNotice(error.message);
-        if (error.code === "stale_export" || error.code === "stale_recipe") {
-          setBatch((previous) =>
-            previous ? { ...previous, info: { ...previous.info, snapshot: null } } : null,
-          );
-          Promise.resolve(refresh?.()).catch(() => {});
-        }
-      }
-    } finally {
-      activeRef.current = null;
-      setOperation(null);
-    }
+    });
   }
 
   function downloadManifest() {
@@ -133,7 +207,7 @@ export default function ExportPanel({ project, call, refresh }) {
       )}
       <p>
         {ready
-          ? `${project.counts.approved.toLocaleString("zh-CN")} 条记录可交付 · 清洗版本 ${project.recipeVersion}`
+          ? `${formatCount(project.counts.approved)} 条记录${holdoutFile ? "已审核通过" : "可交付"} · 清洗版本 ${project.recipeVersion}`
           : "请运行当前清洗配方并审核通过至少一条记录。"}
       </p>
       <div className="tw-grid">
@@ -165,6 +239,70 @@ export default function ExportPanel({ project, call, refresh }) {
           />
         </label>
       </div>
+      {project.template === "sft" && (
+        <section className="tw-stack" aria-labelledby="training-holdout-title">
+          <h3 id="training-holdout-title">外部评测集（可选）</h3>
+          <p className="tw-muted">
+            选择含 prompt 字段的 UTF-8 JSONL，文件不超过 5 MiB，最多 25,000
+            条。按用户消息全文比对，重合的已审核记录会从本次导出排除。
+            文件保留在当前浏览器页面，刷新后需要重新选择。
+          </p>
+          <div className="tw-toolbar">
+            <label className="tw-field">
+              外部评测集文件
+              <input
+                type="file"
+                data-testid="training-holdout-file"
+                accept=".jsonl"
+                disabled={Boolean(operation)}
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  if (file) changeHoldout(file);
+                  event.target.value = "";
+                }}
+              />
+            </label>
+            <button
+              type="button"
+              className="tw-button"
+              data-testid="training-holdout-preview"
+              disabled={!ready || !holdoutFile || Boolean(holdoutError || operation)}
+              onClick={() => runOperation("外部评测集", prepareExport, true)}
+            >
+              核对重合
+            </button>
+            {holdoutFile && (
+              <button
+                type="button"
+                className="tw-button"
+                data-testid="training-holdout-clear"
+                disabled={Boolean(operation)}
+                onClick={() => changeHoldout(null)}
+              >
+                清除评测集
+              </button>
+            )}
+          </div>
+          {holdoutFile && <p className="tw-muted">已选择 {holdoutFile.name}</p>}
+          {holdoutError && (
+            <p className="tw-alert tw-error" role="alert" data-testid="training-holdout-error">
+              {holdoutError} 请替换文件或清除评测集后继续。
+            </p>
+          )}
+          {holdout && (
+            <p className="tw-subtle" role="status" data-testid="training-holdout-summary">
+              评测参考 {formatCount(holdout.referenceRows)} 条 · 唯一提示{" "}
+              {formatCount(holdout.uniquePrompts)} 条 · 排除已审核样本{" "}
+              {formatCount(holdout.excludedRows)} 条
+            </p>
+          )}
+          {emptyAfterHoldout && (
+            <p className="tw-alert" role="status">
+              当前已审核记录均与外部评测集重合，本次没有可导出的数据。
+            </p>
+          )}
+        </section>
+      )}
       <label>
         <input
           type="checkbox"
@@ -182,7 +320,7 @@ export default function ExportPanel({ project, call, refresh }) {
             <button
               type="button"
               className="tw-button tw-primary"
-              disabled={!ready || Boolean(operation)}
+              disabled={!canDownload}
               data-testid={`training-download-${key}`}
               onClick={() => downloadSplit(key, label)}
             >
@@ -192,7 +330,7 @@ export default function ExportPanel({ project, call, refresh }) {
               <button
                 type="button"
                 className="tw-button"
-                disabled={!ready || Boolean(operation)}
+                disabled={!canDownload || Boolean(holdoutFile && !visible?.info.snapshot)}
                 onClick={() => downloadSplit(key, label, true)}
               >
                 写入磁盘 · {label}
@@ -207,22 +345,25 @@ export default function ExportPanel({ project, call, refresh }) {
           </div>
         );
       })}
-      {visible && settings.validationPercent > 0 && visible.info.split.validation === 0 && (
-        <p className="tw-muted">
-          {visible.info.split.groups === 1
-            ? "当前记录都在同一个分组，本次全部进入训练集。"
-            : "当前切分种子下，各分组都进入训练集，本次验证集为空。"}
-        </p>
-      )}
+      {visible &&
+        visible.info.split.train > 0 &&
+        settings.validationPercent > 0 &&
+        visible.info.split.validation === 0 && (
+          <p className="tw-muted">
+            {visible.info.split.groups === 1
+              ? "当前记录都在同一个分组，本次全部进入训练集。"
+              : "当前切分种子下，各分组都进入训练集，本次验证集为空。"}
+          </p>
+        )}
       {operation && (
         <div className="tw-toolbar">
           <span role="status">
             {operation.total === null
-              ? `正在准备${operation.label}…`
+              ? `${operation.checking ? "正在核对" : "正在准备"}${operation.label}…`
               : `${operation.label}已写入 ${operation.rows.toLocaleString("zh-CN")} / ${operation.total.toLocaleString("zh-CN")} 条`}
           </span>
           <button type="button" className="tw-button" onClick={() => activeRef.current?.abort()}>
-            取消导出
+            {operation.checking ? "取消核对" : "取消导出"}
           </button>
         </div>
       )}

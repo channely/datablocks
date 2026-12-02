@@ -117,4 +117,27 @@ describe("buildManifest", () => {
     });
     expect(JSON.stringify(manifest)).not.toMatch(/unconfigured-data-value|row-value-/u);
   });
+
+  it("accounts for external evaluation overlap without carrying reference content", () => {
+    const holdout = {
+      policy: "exact-normalized-user-turn-v1",
+      referenceRows: 2,
+      uniquePrompts: 1,
+      sha256: "a".repeat(64),
+      excludedRows: 1,
+    };
+    const manifest = buildManifest(
+      {
+        project,
+        split: { ...split, train: 1 },
+        holdout: { ...holdout, filename: "private-eval.jsonl", prompts: ["虚构评测题"] },
+      },
+      [],
+    );
+    expect(manifest.holdout).toEqual(holdout);
+    expect(manifest.counts).toMatchObject({ approved: 2, train: 1, validation: 0 });
+    expect(manifest.exclusions).toMatchObject({ total: 10, evaluationOverlap: 1 });
+    expect(JSON.stringify(manifest)).not.toMatch(/private-eval|虚构评测题/u);
+    expect(buildManifest({ project, split }, []).holdout).toBeUndefined();
+  });
 });

@@ -19,6 +19,7 @@ import {
   transact,
   writeRecords,
 } from "./db.js";
+import { readEvaluationHoldout } from "./holdout.js";
 import { getTrainingFormat, readTrainingFile } from "./ingest.js";
 import {
   addToTextProfile,
@@ -205,13 +206,18 @@ function finalSupervisedPrompt(messages) {
   return key;
 }
 
-async function approvedSplitGroups(readApproved, isolateSft, signal) {
+async function approvedSplitGroups(readApproved, isolateSft, signal, holdout) {
   const baseCounts = new Map();
   const earlier = new Map();
   const links = groupLinks();
+  const excluded = holdout ? new Set() : null;
   for await (const rows of readApproved()) {
     checkAbort(signal);
-    for (const { splitGroup, value } of rows) {
+    for (const { ordinal, splitGroup, value } of rows) {
+      if (excluded && value?.messages && holdout.matches(value.messages)) {
+        excluded.add(ordinal);
+        continue;
+      }
       baseCounts.set(splitGroup, (baseCounts.get(splitGroup) ?? 0) + 1);
       if (isolateSft && value?.messages) {
         earlierSupervisedPrompts(value.messages, (key) => {
@@ -223,13 +229,14 @@ async function approvedSplitGroups(readApproved, isolateSft, signal) {
     }
   }
 
-  if (earlier.size === 0) return { counts: baseCounts };
+  if (earlier.size === 0) return { counts: baseCounts, excluded };
 
   // Final prompts are already protected by exact-input review. This pass only
   // matches them to earlier supervised turns in another approved conversation.
   for await (const rows of readApproved()) {
     checkAbort(signal);
-    for (const { splitGroup, value } of rows) {
+    for (const { ordinal, splitGroup, value } of rows) {
+      if (excluded?.has(ordinal)) continue;
       const key = value?.messages && finalSupervisedPrompt(value.messages);
       const prior = earlier.get(key);
       if (prior !== undefined) links.link(prior, splitGroup);
@@ -241,7 +248,7 @@ async function approvedSplitGroups(readApproved, isolateSft, signal) {
     const group = links.find(baseGroup);
     counts.set(group, (counts.get(group) ?? 0) + count);
   }
-  return { counts, resolveGroup: links.find };
+  return { counts, resolveGroup: links.find, excluded };
 }
 
 const QA_EMPTY = { pass: 0, fail: 0, reworked: 0 };
@@ -1369,10 +1376,17 @@ export function createTrainingEngine({ database } = {}) {
       ? "validation"
       : "train";
 
-  async function exportInfo({ projectId, seed = 42, validationPercent = 10 }, { signal }) {
+  async function exportInfo(
+    { projectId, seed = 42, validationPercent = 10, holdoutFile },
+    { signal },
+  ) {
     await active.get(projectId)?.catch(() => {});
     const db = await getDb();
     const project = await load(projectId);
+    const isolateSft = project.template === "sft";
+    if (holdoutFile != null && !isolateSft) {
+      throw issue("unsupported_holdout_template", "评测留出集匹配适用于文本 SFT 项目。");
+    }
     requireCurrent(project);
     const percent = Number(validationPercent);
     if (!Number.isFinite(percent) || percent < 0 || percent >= 100) {
@@ -1383,7 +1397,8 @@ export function createTrainingEngine({ database } = {}) {
       throw issue("invalid_seed", "请提供有效的切分种子。");
     }
 
-    const isolateSft = project.template === "sft";
+    const holdout =
+      holdoutFile == null ? null : await readEvaluationHoldout(holdoutFile, { signal });
     const policy = isolateSft ? "source-and-supervised-prompt-v1" : "source-and-exact-input-v1";
     const readApproved = () =>
       scan(db, "processed", {
@@ -1392,7 +1407,12 @@ export function createTrainingEngine({ database } = {}) {
         snapshot: project.snapshot,
         projectId,
       });
-    const { counts, resolveGroup } = await approvedSplitGroups(readApproved, isolateSft, signal);
+    const { counts, resolveGroup, excluded } = await approvedSplitGroups(
+      readApproved,
+      isolateSft,
+      signal,
+      holdout,
+    );
     checkAbort(signal);
     let train = 0;
     let validation = 0;
@@ -1422,6 +1442,7 @@ export function createTrainingEngine({ database } = {}) {
       validationPercent: percent,
       forcedTrain,
       resolveGroup,
+      excluded,
     });
     const sample = project.qaSample;
     const sampledRows = sample ? await getSampleRows(db, project, sample) : [];
@@ -1440,6 +1461,7 @@ export function createTrainingEngine({ database } = {}) {
         ...project.quality,
         sample: sample ? summarizeSample(sample, sampledRows) : undefined,
       },
+      ...(holdout ? { holdout: { ...holdout.summary, excludedRows: excluded.size } } : {}),
     };
   }
 
@@ -1465,6 +1487,10 @@ export function createTrainingEngine({ database } = {}) {
     })) {
       checkAbort(signal);
       for (const row of rows) {
+        if (session.excluded?.has(row.ordinal)) {
+          cursor = row.ordinal;
+          continue;
+        }
         const group = session.resolveGroup?.(row.splitGroup) ?? row.splitGroup;
         const partition =
           group === session.forcedTrain

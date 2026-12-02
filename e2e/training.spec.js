@@ -310,6 +310,98 @@ test.describe("training workbench", () => {
     expect(consoleErrors).toEqual([]);
   });
 
+  test("excludes exact external holdout prompts from both exports without changing approvals", async ({
+    page,
+    consoleErrors,
+  }) => {
+    await page.route(`${api}/**`, (route) => route.abort());
+    const overlap = "查询合成验证工单的用途。";
+    const safeA = "查看另一份虚构工作台记录。";
+    const safeB = "修改演示账号的通知方式。";
+    const source = [
+      "source,user,assistant",
+      `safe-a,${safeA},打开演示记录。`,
+      `safe-b,${safeB},更新演示设置。`,
+      `overlap,${overlap},这条虚构工单专供验证。`,
+    ].join("\n");
+    const holdoutName = "private-synthetic-evaluation-marker.jsonl";
+    const holdout = Buffer.from(
+      `${JSON.stringify({ prompt: overlap })}\n${JSON.stringify({ prompt: `  ${overlap}  ` })}\n`,
+    );
+    const prompts = (records) => records.map(({ messages }) => messages[0].content);
+    let downloads = 0;
+    page.on("download", () => {
+      downloads += 1;
+    });
+
+    await openWorkbench(page);
+    await createProject(page, "虚构外部评测集隔离");
+    await importText(page, "approved-example.csv", source);
+    await expect(training(page, "import-summary")).toContainText("有效 3 条");
+    await training(page, "apply").click();
+    await training(page, "review").click();
+    for (const prompt of [safeA, safeB, overlap]) {
+      const candidate = row(page, prompt);
+      await candidate.click();
+      await training(page, "approve").click();
+      await expect(candidate).toHaveCount(0);
+    }
+
+    await training(page, "export").click();
+    await training(page, "export-seed").fill("1");
+    await training(page, "validation-percent").fill("50");
+    const picker = training(page, "holdout-file");
+    const selectHoldout = (buffer) =>
+      picker.setInputFiles({
+        name: holdoutName,
+        mimeType: "application/x-ndjson",
+        buffer,
+      });
+    await expect(picker).toBeEnabled();
+    await selectHoldout(Buffer.concat([holdout, Buffer.from('{"prompt":\n')]));
+    await training(page, "holdout-preview").click();
+    await expect(training(page, "holdout-error")).toBeVisible();
+    for (const key of ["train", "validation", "manifest"]) {
+      await expect(training(page, `download-${key}`)).toBeDisabled();
+    }
+    expect(downloads).toBe(0);
+
+    await selectHoldout(holdout);
+    await training(page, "holdout-preview").click();
+    const summary = training(page, "holdout-summary");
+    await expect(summary).toContainText("评测参考 2 条");
+    await expect(summary).toContainText("唯一提示 1 条");
+    await expect(summary).toContainText("排除已审核样本 1 条");
+    expect(prompts(asJsonl(await download(page, "train")))).toEqual([safeA]);
+    expect(prompts(asJsonl(await download(page, "validation")))).toEqual([safeB]);
+    const manifestFile = await download(page, "manifest");
+    const manifest = asJson(manifestFile);
+    expect(manifest.counts).toMatchObject({ imported: 3, approved: 3, train: 1, validation: 1 });
+    expect(manifest.holdout).toEqual({
+      policy: "exact-normalized-user-turn-v1",
+      referenceRows: 2,
+      uniquePrompts: 1,
+      sha256: createHash("sha256").update(holdout).digest("hex"),
+      excludedRows: 1,
+    });
+    expect(manifest.exclusions.evaluationOverlap).toBe(1);
+    expect(manifestFile.bytes.toString("utf8")).not.toContain(holdoutName);
+    expect(manifestFile.bytes.toString("utf8")).not.toContain(overlap);
+
+    await training(page, "review").click();
+    await training(page, "status-filter").selectOption("approved");
+    await expect(training(page, "row")).toHaveCount(3);
+    await expect(row(page, overlap)).toHaveCount(1);
+    await training(page, "export").click();
+    await training(page, "holdout-preview").click();
+    await expect(summary).toContainText("排除已审核样本 1 条");
+    await training(page, "holdout-clear").click();
+    await training(page, "validation-percent").fill("0");
+    expect(prompts(asJsonl(await download(page, "train")))).toEqual([safeA, safeB, overlap]);
+    expect(asJson(await download(page, "manifest")).holdout).toBeUndefined();
+    expect(consoleErrors).toEqual([]);
+  });
+
   test("imports Alpaca instruction and optional input without treating distinct contexts as conflicts", async ({
     page,
     consoleErrors,

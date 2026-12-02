@@ -1,7 +1,9 @@
 export const DEFAULT_TEMPLATE = "sft";
+export const INVALID_SFT_CONTEXT_ISSUE = "可选上下文必须为文本。";
 
 export const DEFAULT_MAPPING = Object.freeze({
   user: "user",
+  context: "",
   assistant: "assistant",
   system: "system",
   messages: "messages",
@@ -44,7 +46,7 @@ export function defaultMapping(template = DEFAULT_TEMPLATE, columns = []) {
 
   const byName = new Map(columns.map((column) => [column.trim().toLowerCase(), column]));
   const fields = template === "classification" ? CLASSIFICATION_FIELDS : SFT_FIELDS;
-  return Object.fromEntries(
+  const mapping = Object.fromEntries(
     Object.entries(DEFAULT_MAPPING).map(([field, name]) => {
       if (!fields.has(field)) return [field, ""];
       const aliases = [name, ...FIELD_ALIASES[field]];
@@ -52,6 +54,15 @@ export function defaultMapping(template = DEFAULT_TEMPLATE, columns = []) {
       return [field, matched ? byName.get(matched) : ""];
     }),
   );
+  // The input column otherwise remains eligible to be the primary user prompt.
+  if (
+    fields === SFT_FIELDS &&
+    mapping.user === byName.get("instruction") &&
+    mapping.assistant === byName.get("output")
+  ) {
+    mapping.context = byName.get("input") ?? "";
+  }
+  return mapping;
 }
 
 const EMAIL_PATTERN = /[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+/giu;
@@ -96,30 +107,44 @@ function readMessages(row, mapping, issues) {
   if (messages != null && messages !== "") {
     if (typeof messages === "string") {
       try {
-        return JSON.parse(messages);
+        return { messages: JSON.parse(messages) };
       } catch {
         issues.push("对话列包含无法解析的 JSON。");
-        return [];
+        return { messages: [] };
       }
     }
-    return messages;
+    return { messages };
   }
 
   const system = getField(row, mapping.system);
   const user = getField(row, mapping.user);
   const assistant = getField(row, mapping.assistant);
-  return [
-    ...(system != null && system !== "" ? [{ role: "system", content: system }] : []),
-    { role: "user", content: user ?? "" },
-    { role: "assistant", content: assistant ?? "" },
-  ];
+  const contextColumn = mapping.context;
+  const context =
+    contextColumn &&
+    ![mapping.user, mapping.system, mapping.assistant, mapping.messages].includes(contextColumn)
+      ? getField(row, contextColumn)
+      : undefined;
+  return {
+    messages: [
+      ...(system != null && system !== "" ? [{ role: "system", content: system }] : []),
+      { role: "user", content: user ?? "" },
+      { role: "assistant", content: assistant ?? "" },
+    ],
+    context,
+  };
 }
 
-function processMessages(messages, recipe, redactions, issues) {
+function processMessages({ messages, context }, recipe, redactions, issues) {
   if (!Array.isArray(messages) || messages.length === 0) {
     if (issues.length === 0) issues.push("对话需要包含至少一条消息。");
     messages = [];
   }
+  if (context != null && typeof context !== "string") {
+    issues.push(INVALID_SFT_CONTEXT_ISSUE);
+  }
+  const cleanedContext = typeof context === "string" ? cleanText(context, recipe, redactions) : "";
+  const hasContext = Boolean(cleanedContext.trim());
 
   let expected = "user";
   const cleaned = messages.map((message, index) => {
@@ -144,7 +169,13 @@ function processMessages(messages, recipe, redactions, issues) {
     ) {
       issues.push(`第 ${index + 1} 条消息包含工具调用，无法导出为纯文本对话。`);
     }
-    const result = { role, content };
+    const result = {
+      role,
+      content:
+        hasContext && role === "user" && content.trim()
+          ? `${content}\n\n${cleanedContext}`
+          : content,
+    };
     if (message?.weight !== undefined) {
       if (role !== "assistant" || (message.weight !== 0 && message.weight !== 1)) {
         issues.push(`第 ${index + 1} 条消息的训练权重无效。`);

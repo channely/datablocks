@@ -2,6 +2,7 @@
 import "fake-indexeddb/auto";
 import { describe, expect, it } from "vitest";
 import { createTrainingEngine } from "./worker.js";
+import { INVALID_SFT_CONTEXT_ISSUE } from "./domain.js";
 import { openTrainingDb, writeRecords } from "./db.js";
 import { createSha256 } from "./sha256.js";
 import { createHash, randomBytes } from "node:crypto";
@@ -448,6 +449,154 @@ describe("training data workflow", () => {
         { field: "text", column: "body", count: 1 },
         { field: "label", column: "category", count: 1 },
       ],
+    });
+  });
+
+  it("retains optional Alpaca context through profiling, masking, review, and export", async () => {
+    const { database, engine, create } = setup();
+    const { id: projectId } = await create();
+    const data = [
+      "instruction,input,output,source",
+      " 概述会话 , 虚构联系方式 demo@example.test 或 13800000000 ,查看工单,case-001",
+      "列出步骤,  ,打开帮助,case-002",
+    ].join("\n");
+    const { project } = await engine.run("importFile", { projectId, file: csv(data) });
+    expect(project.mapping).toMatchObject({
+      user: "instruction",
+      context: "input",
+      assistant: "output",
+      group: "source",
+    });
+    const originalContext = "虚构联系方式 demo@example.test 或 13800000000";
+    const userContent = `概述会话\n\n${originalContext}`;
+    const preview = await engine.run("previewRecipe", { projectId });
+    expect(preview.rows.map((row) => row.input)).toEqual([userContent, "列出步骤"]);
+    expect(preview.rows[0].original.input.trim()).toBe(originalContext);
+
+    const profile = await engine.run("profile", { projectId, view: "raw" });
+    expect(profile.missing).toContainEqual({ field: "context", column: "input", count: 1 });
+    const cleaned = await engine.run("applyRecipe", { projectId });
+    expect(cleaned.counts).toMatchObject({ pending: 2, invalid: 0 });
+    expect(cleaned.recipeHistory.at(-1).mapping.context).toBe("input");
+    const selected = await engine.run("selectAiRows", { projectId, rowIds: [1] });
+    expect(JSON.parse(selected.rows[0].text)).toEqual([
+      user("概述会话\n\n虚构联系方式 [邮箱] 或 [手机号]"),
+    ]);
+    expect(selected.rows[0].redactions).toEqual({ email: 1, phone: 1 });
+
+    const approved = { messages: [user(userContent), { role: "assistant", content: "批准答案" }] };
+    const review = await engine.run("reviewRow", {
+      projectId,
+      rowId: 1,
+      decision: "approved",
+      value: approved,
+    });
+    expect(review.row.value).toEqual(approved);
+    const reopened = createTrainingEngine({ database });
+    expect((await reopened.run("getProject", { projectId })).mapping.context).toBe("input");
+    const delivery = await reopened.run("exportInfo", { projectId, validationPercent: 0 });
+    const train = await reopened.run("exportPage", {
+      projectId,
+      snapshot: delivery.snapshot,
+      split: "train",
+    });
+    expect(train.lines.map((line) => JSON.parse(line))).toEqual([approved]);
+  });
+
+  it("keeps a stored native-messages mapping with no context field usable", async () => {
+    const { database, engine, create } = setup();
+    const { id: projectId } = await create();
+    const messages = [
+      user("查找历史记录"),
+      { role: "assistant", content: "打开账户页面", weight: 0 },
+      user("哪些记录可以查询？"),
+      { role: "assistant", content: "可查询当前账户授权的记录。" },
+    ];
+    await engine.run("importFile", {
+      projectId,
+      file: jsonl(
+        lines([{ messages, instruction: "替代指令", input: "替代上下文", output: "替代回答" }]),
+      ),
+    });
+    const saved = await engine.run("applyRecipe", { projectId });
+    const { context: _context, ...legacyMapping } = saved.mapping;
+    const db = await openTrainingDb(database);
+    await writeRecords(db, "projects", [{ ...saved, mapping: legacyMapping }]);
+
+    const reopened = createTrainingEngine({ database });
+    const preview = await reopened.run("previewRecipe", { projectId });
+    expect(preview.rows[0].value).toEqual({ messages });
+    const reviewed = await reopened.run("reviewRow", {
+      projectId,
+      rowId: 1,
+      decision: "approved",
+      value: { messages },
+    });
+    expect(reviewed.row.value).toEqual({ messages });
+  });
+
+  it("keeps malformed context out of AI and delivery after answer-only edits", async () => {
+    const { database, engine, create } = setup();
+    const { id: projectId } = await create();
+    await engine.run("importFile", {
+      projectId,
+      file: jsonl(
+        lines([
+          { instruction: "查找 café 工单", input: { category: "帮助" }, output: "原始答案" },
+          { instruction: "总结工单", input: "可用上下文", output: "可用答案" },
+        ]),
+      ),
+    });
+    await engine.run("applyRecipe", { projectId });
+    const selected = await engine.run("selectAiRows", { projectId, rowIds: [1, 2] });
+    expect(selected.rows.map((row) => row.id)).toEqual(["2"]);
+    const answerEdit = { messages: [user(" 查找 cafe\u0301 工单 "), assistant("编辑答案")] };
+
+    const rejected = await engine.run("reviewRow", {
+      projectId,
+      rowId: 1,
+      decision: "rejected",
+      value: answerEdit,
+    });
+    expect(rejected.row).toMatchObject({
+      status: "rejected",
+      value: null,
+      issues: [INVALID_SFT_CONTEXT_ISSUE],
+    });
+    const reopened = createTrainingEngine({ database });
+    const pending = await reopened.run("reviewRow", { projectId, rowId: 1, decision: "pending" });
+    expect(pending.row).toMatchObject({
+      status: "pending",
+      value: null,
+      issues: [INVALID_SFT_CONTEXT_ISSUE],
+    });
+    await expect(
+      reopened.run("reviewRow", {
+        projectId,
+        rowId: 1,
+        decision: "approved",
+        value: answerEdit,
+      }),
+    ).rejects.toMatchObject({ code: "row_invalid", message: INVALID_SFT_CONTEXT_ISSUE });
+    expect((await reopened.run("selectAiRows", { projectId, rowIds: [1] })).rows).toEqual([]);
+
+    const correctedPrompt = user("查找 café 工单\n\n类别为帮助");
+    await reopened.run("reviewRow", {
+      projectId,
+      rowId: 1,
+      decision: "pending",
+      value: { messages: [correctedPrompt, assistant("")] },
+    });
+    const corrected = await reopened.run("reviewRow", {
+      projectId,
+      rowId: 1,
+      decision: "approved",
+      value: { messages: [correctedPrompt, assistant("编辑答案")] },
+    });
+    expect(corrected.row).toMatchObject({
+      status: "approved",
+      input: correctedPrompt.content,
+      issues: [],
     });
   });
 });

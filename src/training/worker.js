@@ -1,6 +1,7 @@
 import {
   DEFAULT_RECIPE,
   DEFAULT_RUBRIC,
+  INVALID_SFT_CONTEXT_ISSUE,
   defaultMapping,
   hashString,
   processRow,
@@ -135,6 +136,7 @@ function readableRow(row) {
     outputHash: _outputHash,
     splitGroup: _splitGroup,
     groupHash: _groupHash,
+    invalidContextInputHash: _invalidContextInputHash,
     projectId: _projectId,
     ...rest
   } = row;
@@ -782,15 +784,23 @@ export function createTrainingEngine({ database } = {}) {
         throw issue("stale_row", "记录已更新，请刷新后再审核。");
       }
       const parsed = value === undefined ? null : validateValue(value, settings(project));
-      const nextValue = parsed ? parsed.value : row.value;
       const nextDraft = parsed ? parsed.draft : row.draft;
       const inputHash = parsed
         ? parsed.inputKey
           ? digestText(parsed.inputKey)
           : ""
         : row.inputHash;
+      const invalidContextInputHash = row.invalidContextInputHash ?? row.inputHash;
+      const unresolvedContext =
+        row.issues.includes(INVALID_SFT_CONTEXT_ISSUE) &&
+        !(parsed?.value && inputHash !== invalidContextInputHash);
+      let issues = parsed?.issues ?? row.issues;
+      if (unresolvedContext && !issues.includes(INVALID_SFT_CONTEXT_ISSUE)) {
+        issues = [...issues, INVALID_SFT_CONTEXT_ISSUE];
+      }
+      const nextValue = unresolvedContext ? null : parsed ? parsed.value : row.value;
       if (decision === "approved" && !nextValue) {
-        throw issue("row_invalid", (parsed?.issues ?? row.issues).join(" ") || "请修复这条记录。");
+        throw issue("row_invalid", issues.join(" ") || "请修复这条记录。");
       }
       const qa =
         row.qa?.decision === "fail" || parsed || decision !== "approved" ? undefined : row.qa;
@@ -799,10 +809,11 @@ export function createTrainingEngine({ database } = {}) {
         status: decision,
         value: nextValue,
         draft: nextDraft,
-        issues: parsed?.issues ?? row.issues,
+        issues,
         input: parsed?.input ?? row.input,
         target: parsed?.target ?? row.target,
         inputHash,
+        invalidContextInputHash: unresolvedContext ? invalidContextInputHash : undefined,
         outputHash: parsed?.outputKey ? digestText(parsed.outputKey) : row.outputHash,
         revision: row.revision + 1,
         review: {
@@ -1062,7 +1073,13 @@ export function createTrainingEngine({ database } = {}) {
       recipe: { ...options.recipe, redactEmail: true, redactPhone: true },
     };
     function select(row) {
-      if (!row || ["approved", "rejected", "duplicate"].includes(row.status)) return;
+      if (
+        !row ||
+        ["approved", "rejected", "duplicate"].includes(row.status) ||
+        row.issues.includes(INVALID_SFT_CONTEXT_ISSUE)
+      ) {
+        return;
+      }
       const safe = validateValue(row.draft, safeOptions);
       if (!safe.input.trim()) return;
       const text =

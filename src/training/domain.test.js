@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { defaultMapping, hashString, processRow, validateValue } from "./domain";
+import {
+  INVALID_SFT_CONTEXT_ISSUE,
+  defaultMapping,
+  hashString,
+  processRow,
+  validateValue,
+} from "./domain";
 
 describe("training field mapping", () => {
   it("detects aliases while retaining the exact source names", () => {
@@ -15,6 +21,24 @@ describe("training field mapping", () => {
       label: "LABEL",
       group: "来源组",
     });
+  });
+
+  it("infers optional Alpaca context only when instruction and output are selected", () => {
+    expect(defaultMapping("sft", ["Instruction", "INPUT", "Output"])).toMatchObject({
+      user: "Instruction",
+      context: "INPUT",
+      assistant: "Output",
+    });
+    expect(defaultMapping("sft", ["input", "output"])).toMatchObject({
+      user: "input",
+      context: "",
+    });
+    expect(defaultMapping("sft", ["user", "instruction", "input", "output"]).context).toBe("");
+    expect(defaultMapping("sft", ["instruction", "input", "output", "messages"])).toMatchObject({
+      context: "input",
+      messages: "messages",
+    });
+    expect(defaultMapping("classification", ["instruction", "input", "output"]).context).toBe("");
   });
 });
 
@@ -38,6 +62,97 @@ describe("SFT records", () => {
     });
     expect(row.groupKey).toBe('["source","001"]');
     expect(source.prompt).toBe(" cafe\u0301\r\n说明 ");
+  });
+
+  it("includes optional context in the prompt and its deduplication signature", () => {
+    const source = { instruction: "  翻译成英文  ", input: "  第一段  ", output: "Paragraph 1" };
+    const options = { mapping: defaultMapping("sft", Object.keys(source)) };
+    const first = processRow(source, options);
+    const second = processRow({ ...source, input: " 第二段 " }, options);
+    expect(first.value.messages[0]).toEqual({ role: "user", content: "翻译成英文\n\n第一段" });
+    expect(second.input).toBe("翻译成英文\n\n第二段");
+    expect(second.inputKey).not.toBe(first.inputKey);
+    expect(source.input).toBe("  第一段  ");
+  });
+
+  it("uses populated native messages and keeps context on flat rows in the same import", () => {
+    const source = {
+      instruction: "翻译成英文",
+      input: "第一段",
+      output: "Paragraph 1",
+      messages: "",
+    };
+    const options = { mapping: defaultMapping("sft", Object.keys(source)) };
+    const messages = [
+      { role: "user", content: "现成问题" },
+      { role: "assistant", content: "现成回复" },
+    ];
+    const native = processRow({ ...source, input: 123, messages }, options);
+    expect(native.value).toEqual({ messages });
+    expect(native.issues).toEqual([]);
+    const flat = processRow(source, options);
+    expect(flat.value.messages[0].content).toBe("翻译成英文\n\n第一段");
+  });
+
+  it.each([undefined, null, "", " \r\n "])(
+    "omits an absent or blank optional context (%j)",
+    (input) => {
+      const source = { instruction: "改写句子", input, output: "答复" };
+      const row = processRow(source, { mapping: defaultMapping("sft", Object.keys(source)) });
+      expect(row.value.messages[0].content).toBe("改写句子");
+    },
+  );
+
+  it("rejects a nontext context and requires the primary instruction independently", () => {
+    const options = { mapping: { user: "task", context: "reference", assistant: "answer" } };
+    const nontext = processRow(
+      { task: "归纳内容", reference: { item: "文本" }, answer: "答复" },
+      options,
+    );
+    const noTask = processRow({ task: "  ", reference: "补充材料", answer: "答复" }, options);
+    expect(nontext.value).toBeNull();
+    expect(nontext.issues).toContain(INVALID_SFT_CONTEXT_ISSUE);
+    expect(noTask.value).toBeNull();
+    expect(noTask.input).toBe("");
+  });
+
+  it("cleanly masks context once and includes the joined prompt in length validation", () => {
+    const source = {
+      user: " 摘录 ",
+      notes: " cafe\u0301\r\ndemo@example.test ",
+      assistant: "答复",
+    };
+    const input = "摘录\n\ncafé\n[邮箱]";
+    const options = {
+      mapping: { context: "notes" },
+      recipe: { redactEmail: true, maxLength: input.length - 1 },
+    };
+    const row = processRow(source, options);
+    expect(row.input).toBe(input);
+    expect(row.redactions).toEqual({ email: 1, phone: 0 });
+    expect(row.value).toBeNull();
+    expect(row.issues).toContain(
+      `清洗后输入长度为 ${input.length}，超过上限 ${input.length - 1}。`,
+    );
+  });
+
+  it("ignores context reused from another role and gives populated native messages precedence", () => {
+    const source = { user: "问题 demo@example.test", system: "系统", assistant: "答复" };
+    for (const context of ["user", "system", "assistant"]) {
+      const row = processRow(source, { mapping: { context }, recipe: { redactEmail: true } });
+      expect(row.input).toBe("问题 [邮箱]");
+      expect(row.redactions.email).toBe(1);
+    }
+
+    const messages = [
+      { role: "user", content: "现成问题" },
+      { role: "assistant", content: "现成回复" },
+    ];
+    const native = processRow(
+      { ...source, reference: 123, messages },
+      { mapping: { context: "reference" } },
+    );
+    expect(native.value).toEqual({ messages });
   });
 
   it("keeps the native conversation and compares its full history and final answer separately", () => {

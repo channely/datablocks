@@ -193,6 +193,13 @@ const HeaderTools = ({ onFlowTitleChange }) => {
               {statusLabel}
             </div>
           )}
+          {!demoMode && (
+            <HeaderLabel>
+              <a href={import.meta.env.BASE_URL + "training.html"} data-testid="training-link">
+                Training
+              </a>
+            </HeaderLabel>
+          )}
           <HeaderLabel className="mr-0">
             <a href="https://github.com/channely/datablocks" target="_blank" rel="noreferrer">
               GitHub

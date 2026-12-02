@@ -52,6 +52,7 @@ export default [
       "playwright.config.js",
       "eslint.config.js",
       "scripts/**/*.mjs",
+      "server/**/*.mjs",
       "e2e/**/*.js",
     ],
     languageOptions: {

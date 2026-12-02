@@ -7,6 +7,16 @@ A node-based editor for data processing, geo analysis, and visualization — in 
 
 **Live demo:** https://channely.github.io/datablocks/
 
+## Training data workbench
+
+Open **Training** from the canvas header to import, clean, review, and export Chinese or English
+text training data. The workbench supports UTF-8 CSV and JSONL, text SFT and single-label
+classification, source-grouped validation splits, and SHA-256 delivery manifests.
+
+Projects are stored in the current browser. Run the dedicated training build for customer data
+and optional Alibaba Bailian annotation. Keeping it on a separate origin isolates its data from
+code executed by the canvas. See the [training deployment and operations guide](docs/TRAINING-DEPLOY.md).
+
 ---
 
 ## What is datablocks?

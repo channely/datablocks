@@ -1,0 +1,273 @@
+export const DEFAULT_TEMPLATE = "sft";
+
+export const DEFAULT_MAPPING = Object.freeze({
+  user: "user",
+  assistant: "assistant",
+  system: "system",
+  messages: "messages",
+  text: "text",
+  label: "label",
+  group: "source",
+});
+
+export const DEFAULT_RECIPE = Object.freeze({
+  trim: true,
+  normalizeUnicode: true,
+  normalizeNewlines: true,
+  redactEmail: false,
+  redactPhone: false,
+  minLength: 0,
+  maxLength: 0,
+});
+
+export const DEFAULT_RUBRIC = Object.freeze({
+  sft: "根据用户问题给出准确、简明、可执行的回复。保留已知事实，信息不足时说明缺失条件，避免编造政策或承诺。",
+  classification:
+    "根据文本的主要意图选一个标签。遇到信息不足或多个标签都适用的情况，说明原因并交给人工复核。",
+});
+
+const FIELD_ALIASES = {
+  user: ["prompt", "question", "instruction", "input", "问题", "指令", "输入"],
+  assistant: ["response", "answer", "completion", "output", "回复", "回答", "输出"],
+  system: ["system_prompt", "系统提示"],
+  messages: ["conversation", "对话", "消息"],
+  text: ["content", "input", "prompt", "question", "文本", "内容", "输入", "问题"],
+  label: ["category", "class", "target", "标签", "分类", "类别"],
+  group: ["source_id", "source_group", "group", "thread_id", "document_id", "来源", "来源组"],
+};
+
+const SFT_FIELDS = new Set(["user", "assistant", "system", "messages", "group"]);
+const CLASSIFICATION_FIELDS = new Set(["text", "label", "group"]);
+
+export function defaultMapping(template = DEFAULT_TEMPLATE, columns = []) {
+  if (columns.length === 0) return { ...DEFAULT_MAPPING };
+
+  const byName = new Map(columns.map((column) => [column.trim().toLowerCase(), column]));
+  const fields = template === "classification" ? CLASSIFICATION_FIELDS : SFT_FIELDS;
+  return Object.fromEntries(
+    Object.entries(DEFAULT_MAPPING).map(([field, name]) => {
+      if (!fields.has(field)) return [field, ""];
+      const aliases = [name, ...FIELD_ALIASES[field]];
+      const matched = aliases.find((alias) => byName.has(alias));
+      return [field, matched ? byName.get(matched) : ""];
+    }),
+  );
+}
+
+const EMAIL_PATTERN = /[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+/giu;
+const PHONE_PATTERN = /(?<![a-z0-9_])(?:\+86[ -]?)?1[3-9][0-9]{9}(?![a-z0-9_])/giu;
+
+function cleanText(value, recipe, redactions) {
+  if (typeof value !== "string") return "";
+  let text = value;
+  if (recipe.normalizeUnicode) text = text.normalize("NFC");
+  if (recipe.normalizeNewlines) text = text.replace(/\r\n?/gu, "\n");
+  if (recipe.trim) text = text.trim();
+  if (recipe.redactEmail) {
+    text = text.replace(EMAIL_PATTERN, () => {
+      redactions.email += 1;
+      return "[邮箱]";
+    });
+  }
+  if (recipe.redactPhone) {
+    text = text.replace(PHONE_PATTERN, () => {
+      redactions.phone += 1;
+      return "[手机号]";
+    });
+  }
+  return text;
+}
+
+function getField(row, name) {
+  return name && Object.hasOwn(row, name) ? row[name] : undefined;
+}
+
+function checkInputLength(length, { minLength, maxLength }, issues) {
+  if (Number.isSafeInteger(minLength) && minLength > 0 && length < minLength) {
+    issues.push(`清洗后输入长度为 ${length}，短于下限 ${minLength}。`);
+  }
+  if (Number.isSafeInteger(maxLength) && maxLength > 0 && length > maxLength) {
+    issues.push(`清洗后输入长度为 ${length}，超过上限 ${maxLength}。`);
+  }
+}
+
+function readMessages(row, mapping, issues) {
+  const messages = getField(row, mapping.messages);
+  if (messages != null && messages !== "") {
+    if (typeof messages === "string") {
+      try {
+        return JSON.parse(messages);
+      } catch {
+        issues.push("对话列包含无法解析的 JSON。");
+        return [];
+      }
+    }
+    return messages;
+  }
+
+  const system = getField(row, mapping.system);
+  const user = getField(row, mapping.user);
+  const assistant = getField(row, mapping.assistant);
+  return [
+    ...(system != null && system !== "" ? [{ role: "system", content: system }] : []),
+    { role: "user", content: user ?? "" },
+    { role: "assistant", content: assistant ?? "" },
+  ];
+}
+
+function processMessages(messages, recipe, redactions, issues) {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    if (issues.length === 0) issues.push("对话需要包含至少一条消息。");
+    messages = [];
+  }
+
+  let expected = "user";
+  const cleaned = messages.map((message, index) => {
+    const role = typeof message?.role === "string" ? message.role : "";
+    const content = cleanText(message?.content, recipe, redactions);
+    const finalAssistant = role === "assistant" && index === messages.length - 1;
+    if (!(role === "system" && index === 0)) {
+      if (role !== expected) issues.push(`第 ${index + 1} 条消息应为 ${expected} 角色。`);
+      if (role === "user" || role === "assistant") {
+        expected = role === "user" ? "assistant" : "user";
+      }
+    }
+    if (typeof message?.content !== "string") {
+      issues.push(`第 ${index + 1} 条消息的内容必须为文本。`);
+    } else if (!finalAssistant && !content.trim()) {
+      issues.push(`第 ${index + 1} 条消息的内容为空。`);
+    }
+    const calls = message?.tool_calls;
+    if (
+      message?.function_call != null ||
+      (calls != null && (!Array.isArray(calls) || calls.length > 0))
+    ) {
+      issues.push(`第 ${index + 1} 条消息包含工具调用，无法导出为纯文本对话。`);
+    }
+    const result = { role, content };
+    if (message?.weight !== undefined) {
+      if (role !== "assistant" || (message.weight !== 0 && message.weight !== 1)) {
+        issues.push(`第 ${index + 1} 条消息的训练权重无效。`);
+      } else {
+        result.weight = message.weight;
+      }
+    }
+    return result;
+  });
+
+  const last = cleaned.at(-1);
+  const target = last?.role === "assistant" ? last.content : "";
+  const prompt = last?.role === "assistant" ? cleaned.slice(0, -1) : cleaned;
+  const input = prompt.findLast((message) => message.role === "user")?.content ?? "";
+  if (recipe.minLength || recipe.maxLength) {
+    const length = prompt.reduce((sum, message) => sum + message.content.length, 0);
+    checkInputLength(length, recipe, issues);
+  }
+  if (!input.trim() && !cleaned.some((message) => message.role === "user")) {
+    issues.push("对话缺少用户消息。");
+  }
+  if (!target.trim()) issues.push("对话缺少最后一条助手回复。");
+  const weights = cleaned
+    .filter((message) => message.role === "assistant")
+    .map(({ weight }) => weight ?? 1);
+  if (weights.length > 0 && weights.every((weight) => weight === 0)) {
+    issues.push("至少一条助手回复需要启用训练权重。");
+  }
+
+  return {
+    draft: {
+      messages:
+        last?.role === "assistant" ? cleaned : [...cleaned, { role: "assistant", content: "" }],
+    },
+    input,
+    target,
+    inputKey: input.trim()
+      ? JSON.stringify(prompt.map(({ role, content }) => ({ role, content })))
+      : "",
+    outputKey: target.trim() ? JSON.stringify([target, weights]) : "",
+  };
+}
+
+function getAllowedLabels(allowedLabels) {
+  if (Array.isArray(allowedLabels)) return allowedLabels;
+  return typeof allowedLabels === "string" ? allowedLabels.split(/[,，\r\n]+/u) : [];
+}
+
+function processClassification(row, mapping, recipe, allowedLabels, redactions, issues) {
+  const input = cleanText(getField(row, mapping.text), recipe, redactions);
+  const target = cleanText(getField(row, mapping.label), recipe, redactions);
+  const labels = getAllowedLabels(allowedLabels)
+    .map((label) => cleanText(label, recipe, { email: 0, phone: 0 }))
+    .filter((label) => label.trim());
+  checkInputLength(input.length, recipe, issues);
+  if (!input.trim()) issues.push("分类文本为空或不是文本。");
+  if (!target.trim()) issues.push("分类标签为空或不是文本。");
+  else if (labels.length > 0 && !labels.includes(target)) issues.push("分类标签不在允许列表中。");
+
+  return {
+    draft: { text: input, label: target },
+    input,
+    target,
+    inputKey: input.trim() ? input : "",
+    outputKey: target.trim() ? target : "",
+  };
+}
+
+/** Build a reviewable draft while retaining a separate, exportable value for valid rows. */
+export function processRow(
+  row,
+  { template = DEFAULT_TEMPLATE, mapping, recipe, allowedLabels } = {},
+) {
+  const issues = [];
+  const redactions = { email: 0, phone: 0 };
+  if (row === null || typeof row !== "object" || Array.isArray(row)) {
+    row = {};
+    issues.push("数据记录必须是包含字段的对象。");
+  }
+  const sourceMapping = { ...DEFAULT_MAPPING, ...mapping };
+  const cleanRecipe = { ...DEFAULT_RECIPE, ...recipe };
+  const result =
+    template === "classification"
+      ? processClassification(row, sourceMapping, cleanRecipe, allowedLabels, redactions, issues)
+      : processMessages(readMessages(row, sourceMapping, issues), cleanRecipe, redactions, issues);
+  const source = getField(row, sourceMapping.group);
+  const group =
+    typeof source === "string" || typeof source === "number" ? String(source).trim() : "";
+
+  return {
+    ...result,
+    value: issues.length === 0 ? result.draft : null,
+    issues,
+    groupKey: group
+      ? JSON.stringify(["source", group.normalize("NFC")])
+      : result.inputKey && JSON.stringify(["input", result.inputKey]),
+    redactions,
+  };
+}
+
+/** Review uses export-shaped fields even when the source used different field names. */
+export function validateValue(value, options) {
+  return processRow(value, { ...options, mapping: DEFAULT_MAPPING });
+}
+
+/** FNV-1a over UTF-16 code units for repeatable sampling and split assignment. */
+export function hashString(value) {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = Math.imul(hash ^ value.charCodeAt(index), 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+export const DEMO_CSV = `source,user,assistant,text,label,system
+订单-示例01,在哪里查看订单进度？,在账户的订单页面打开对应订单并查看当前状态。,想知道订单现在到哪里了,订单,
+订单-示例01,在哪里查看订单进度？,在账户的订单页面打开对应订单并查看当前状态。,想知道订单现在到哪里了,订单,
+订单-示例01,如何下载电子发票？,在订单详情页打开已开具的电子发票并下载。,想下载订单的电子发票,订单,
+账户-示例01,怎样修改登录密码？,在账户安全设置中选择修改密码并按提示完成验证。,想更新登录密码,账户,
+账户-示例01,怎么更换通知邮箱？,在账户设置中修改通知邮箱，并完成新地址验证。,需要把通知邮箱更换为 demo@example.test,账户,
+物流-示例01,包裹显示签收但没有收到怎么办？,先核对签收地点和代收信息，再通过订单详情联系配送支持。,包裹显示签收但我没有收到,物流,
+物流-示例02,能更改配送地址吗？,先确认包裹状态，并通过订单详情提交地址变更请求。,需要更改配送地址,物流,
+物流-示例03,能更改配送地址吗？,在账户上直接更改配送地址即可。,需要更改配送地址,账户,
+退换-示例01,收到的商品有问题怎么处理？,在订单详情页发起售后申请并填写问题情况。,商品有问题需要售后,退换,
+退换-示例02,退货申请在哪里查询？,,想查看退货申请目前进度,,
+`;

@@ -40,6 +40,12 @@ jobs:
       - name: Unit tests with coverage
         run: npm run test:coverage
 
+      - name: Training server tests
+        run: npm run test:training-server
+
+      - name: Build training workbench
+        run: npm run build:training
+
       - name: Build
         run: npm run build
 

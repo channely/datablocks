@@ -1,0 +1,272 @@
+// @vitest-environment node
+import "fake-indexeddb/auto";
+import { describe, expect, it } from "vitest";
+import { createTrainingEngine } from "./worker.js";
+import { openTrainingDb, writeRecords } from "./db.js";
+import { createSha256 } from "./sha256.js";
+import { createHash, randomBytes } from "node:crypto";
+
+function setup(template = "sft") {
+  const database = `training-test-${crypto.randomUUID()}`;
+  const engine = createTrainingEngine({ database });
+  const create = () => engine.run("createProject", { name: "交付样本", template });
+  return { database, engine, create };
+}
+
+const csv = (text) => new File([text], "support.csv", { type: "text/csv" });
+const jsonl = (text) => new File([text], "support.jsonl");
+const lines = (records) => records.map((row) => JSON.stringify(row)).join("\n");
+
+describe("training data workflow", () => {
+  it("keeps original data, conflicts, and rejects distinct and exports only approved rows", async () => {
+    const { engine, create } = setup();
+    const { id: projectId } = await create();
+    const { project } = await engine.run("importFile", {
+      projectId,
+      file: jsonl(
+        lines([
+          { source: "001", user: "相同问题", assistant: "答案甲" },
+          { source: "002", user: "相同问题", assistant: "答案乙" },
+          { source: "001", user: "不同问题", assistant: "其他答案" },
+          { source: "003", user: "另一个问题", assistant: "额外答案" },
+          { source: "003", user: "另一个问题", assistant: "额外答案" },
+          { source: "004", user: "没有答案", assistant: "" },
+        ]) + "\n{bad",
+      ),
+    });
+    expect(project.rawCount).toBe(6);
+    expect(project.rejectedCount).toBe(1);
+    expect((await engine.run("listRows", { projectId, view: "rejected" })).rows[0]).toMatchObject({
+      line: 7,
+      ordinal: 7,
+    });
+
+    const prepared = await engine.run("applyRecipe", { projectId });
+    expect(prepared.counts).toMatchObject({ conflict: 2, duplicate: 1, pending: 3 });
+    const conflicts = await engine.run("listRows", { projectId, status: "conflict", limit: 1 });
+    expect(conflicts.rows[0]).toMatchObject({ original: { source: "001" }, status: "conflict" });
+    expect(
+      (await engine.run("listRows", { projectId, status: "conflict", after: conflicts.next })).rows,
+    ).toHaveLength(1);
+
+    for (const rowId of [1, 3, 4]) {
+      await engine.run("reviewRow", { projectId, rowId, decision: "approved" });
+    }
+    await expect(
+      engine.run("reviewRow", { projectId, rowId: 2, decision: "approved" }),
+    ).rejects.toMatchObject({ code: "duplicate_approval" });
+    await expect(
+      engine.run("reviewRow", { projectId, rowId: 6, decision: "approved" }),
+    ).rejects.toMatchObject({ code: "row_invalid" });
+
+    const info = await engine.run("exportInfo", { projectId, seed: 42, validationPercent: 50 });
+    expect(info.split.train + info.split.validation).toBe(3);
+    expect(info.split.groups).toBe(2);
+    const parts = await Promise.all(
+      ["train", "validation"].map((split) =>
+        engine.run("exportPage", { projectId, snapshot: info.snapshot, split }),
+      ),
+    );
+    const prompts = parts.map(({ lines }) =>
+      lines.map((line) => JSON.parse(line).messages[0].content),
+    );
+    expect(prompts.flat()).not.toContain("没有答案");
+    expect(prompts.some((part) => part.includes("相同问题") && part.includes("不同问题"))).toBe(
+      true,
+    );
+
+    await engine.run("updateProject", { projectId, reviewMinutes: 15 });
+    await expect(
+      engine.run("exportPage", { projectId, snapshot: info.snapshot, split: "train" }),
+    ).rejects.toMatchObject({ code: "stale_export" });
+  });
+
+  it("resumes a paused import exactly once and restores locally after opening another engine", async () => {
+    const { database, engine, create } = setup("classification");
+    const { id: projectId } = await create();
+    const file = csv(
+      "source,text,label\n" +
+        Array.from({ length: 650 }, (_, index) => `000${index},输入内容 ${index},标签\n`).join(""),
+    );
+    const controller = new AbortController();
+    await expect(
+      engine.run(
+        "importFile",
+        { projectId, file },
+        {
+          signal: controller.signal,
+          progress: ({ phase }) => {
+            if (phase === "import") controller.abort();
+          },
+        },
+      ),
+    ).rejects.toThrow();
+    const paused = await engine.run("getProject", { projectId });
+    expect(paused.rawCount).toBeGreaterThan(0);
+    expect(paused.rawCount).toBeLessThan(650);
+    expect(paused.imports[0].status).toBe("paused");
+
+    const reopened = createTrainingEngine({ database });
+    const applied = await reopened.run("importFile", { projectId, file });
+    expect(applied.project.rawCount).toBe(650);
+    expect(applied.project.imports).toHaveLength(1);
+    const raw = await reopened.run("listRows", { projectId, view: "raw" });
+    expect(raw.rows[0].original.source).toBe("0000");
+    expect((await reopened.run("importFile", { projectId, file })).alreadyImported).toBe(true);
+  });
+
+  it("masks selected AI fields, rejects stale suggestions, and persists interrupted jobs", async () => {
+    const { database, engine, create } = setup("classification");
+    const { id: projectId } = await create();
+    await engine.run("importFile", {
+      projectId,
+      file: csv("source,text,label\ncase-1,联系 reader@example.test 或 13800000000,支持\n"),
+    });
+    await engine.run("applyRecipe", { projectId });
+    const selected = await engine.run("selectAiRows", { projectId });
+    expect(selected.rows[0]).toMatchObject({ text: "联系 [邮箱] 或 [手机号]" });
+    const job = await engine.run("startAiJob", { projectId, model: "test", rows: selected.rows });
+    const secondEngine = createTrainingEngine({ database });
+    expect((await secondEngine.run("getAiJobs", { projectId }))[0].status).toBe("running");
+    await engine.run("updateProject", { projectId, rubric: "使用更清晰的分类规则。" });
+    const stored = await engine.run("saveAiResult", {
+      ...selected.rows[0],
+      projectId,
+      jobId: job.id,
+      suggestion: { label: "建议" },
+      usage: { inputTokens: 8, outputTokens: 2, totalTokens: 10 },
+    });
+    expect(stored.stale).toBe(true);
+    expect(stored.project.aiUsage).toMatchObject({ totalTokens: 10, calls: 1 });
+    expect((await engine.run("getAiJobs", { projectId }))[0].items["1"].status).toBe("stale");
+    await engine.run("finishAiJob", { projectId, jobId: job.id, status: "paused" });
+    // Model a browser closing before the job could store its final status.
+    const db = await openTrainingDb(database);
+    await writeRecords(db, "aiJobs", [job]);
+    db.close();
+    expect((await secondEngine.run("getAiJobs", { projectId }))[0].status).toBe("interrupted");
+  });
+
+  it("resumes the original AI job and excludes already completed records", async () => {
+    const { database, engine, create } = setup("classification");
+    const { id: projectId } = await create();
+    await engine.run("importFile", {
+      projectId,
+      file: csv("source,text,label\ncase-1,第一条,支持\ncase-2,第二条,退货\n"),
+    });
+    await engine.run("applyRecipe", { projectId });
+    const selected = await engine.run("selectAiRows", { projectId });
+    const model = "test";
+    const first = await engine.run("startAiJob", { projectId, model, rows: selected.rows });
+    await engine.run("saveAiResult", {
+      ...selected.rows[0],
+      projectId,
+      jobId: first.id,
+      suggestion: { label: "支持" },
+    });
+    const reopened = createTrainingEngine({ database });
+    const resume = { projectId, model, resumeJobId: first.id };
+    const preview = await reopened.run("selectAiRows", { ...resume, rowIds: [1, 2] });
+    expect(preview.rows.map(({ id }) => id)).toEqual(["2"]);
+    await expect(
+      reopened.run("startAiJob", { ...resume, rows: preview.rows }),
+    ).rejects.toMatchObject({ code: "busy_ai_job" });
+    expect(await engine.run("finishAiJob", { projectId, jobId: first.id })).toMatchObject({
+      status: "paused",
+    });
+    await expect(
+      reopened.run("startAiJob", { ...resume, rows: selected.rows }),
+    ).rejects.toMatchObject({ code: "changed_ai_job" });
+    const second = await reopened.run("startAiJob", { ...resume, rows: preview.rows });
+    expect(second.id).toBe(first.id);
+    expect(second.items["1"].status).toBe("complete");
+    await reopened.run("saveAiResult", {
+      ...preview.rows[0],
+      projectId,
+      jobId: second.id,
+      suggestion: { label: "退货" },
+    });
+    await reopened.run("finishAiJob", { projectId, jobId: second.id });
+
+    const history = await reopened.run("getAiJobs", { projectId });
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({ id: first.id, status: "complete" });
+    expect((await reopened.run("selectAiRows", resume)).rows).toEqual([]);
+  });
+
+  it("keeps a failed QA record in the sample while excluding it from delivery", async () => {
+    const { database, engine, create } = setup("classification");
+    const { id: projectId } = await create();
+    await engine.run("importFile", {
+      projectId,
+      file: csv("source,text,label\ncase-1,第一条,支持\ncase-2,第二条,退货\n"),
+    });
+    await engine.run("applyRecipe", { projectId });
+    await Promise.all(
+      [1, 2].map((rowId) => engine.run("reviewRow", { projectId, rowId, decision: "approved" })),
+    );
+    const sample = await engine.run("getSample", { projectId, seed: 73 });
+    expect(sample.rows).toHaveLength(2);
+    expect(sample.strata).toHaveLength(2);
+    await engine.run("recordQa", { projectId, rowId: 1, decision: "fail", reason: "标签需复核" });
+    const reopened = createTrainingEngine({ database });
+    const savedSample = await reopened.run("getSample", { projectId, seed: 73 });
+    expect(savedSample.rows.map((row) => row.id)).toEqual(sample.rows.map((row) => row.id));
+    expect(savedSample.statistics["支持"]).toMatchObject({ fail: 1, sampled: 1 });
+    const info = await reopened.run("exportInfo", { projectId, validationPercent: 0 });
+    expect(info.split.train).toBe(1);
+    expect(info.quality.sample).toMatchObject({ seed: 73, count: 2 });
+    expect(
+      (
+        await reopened.run("exportPage", {
+          projectId,
+          snapshot: info.snapshot,
+          split: "train",
+        })
+      ).lines,
+    ).toEqual(['{"text":"第二条","label":"退货"}']);
+  });
+
+  it("profiles mapped nulls, length buckets, and tracked labels by streaming raw records", async () => {
+    const { engine, create } = setup("classification");
+    const { id: projectId } = await create();
+    await engine.run("importFile", {
+      projectId,
+      file: jsonl(
+        lines([
+          { body: "短", category: "支持" },
+          { body: " 长 ".repeat(600), category: "支持" },
+          { body: null },
+        ]),
+      ),
+    });
+    const result = await engine.run("profile", {
+      projectId,
+      mapping: { text: "body", label: "category" },
+    });
+    expect(result).toMatchObject({
+      rows: 3,
+      length: { short: 2, medium: 0, long: 1, extraLong: 0 },
+      labels: [{ label: "支持", count: 2 }],
+      empty: 1,
+      missing: [
+        { field: "text", column: "body", count: 1 },
+        { field: "label", column: "category", count: 1 },
+      ],
+    });
+  });
+});
+
+describe("incremental SHA-256", () => {
+  it.each([0, 1, 55, 56, 63, 64, 65, 131, 3210])(
+    "agrees with node:crypto at %s byte boundaries",
+    (length) => {
+      const message = randomBytes(length);
+      const calculated = createSha256();
+      for (let index = 0; index < length; index += 17) {
+        calculated.update(message.subarray(index, index + 17));
+      }
+      expect(calculated.digestHex()).toBe(createHash("sha256").update(message).digest("hex"));
+    },
+  );
+});

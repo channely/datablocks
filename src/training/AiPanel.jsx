@@ -693,9 +693,13 @@ export default function AiPanel({ project, call, refresh, onReview, gateway, act
               {sourceLabel}
               {extraFields && includeContext ? "、系统及历史对话" : ""}
               {extraFields && includeTarget ? "、现有参考回复" : ""}、本地记录编号及标注指南
-              {!sft ? "、允许标签" : ""}
-              。样本文本中可识别的邮箱和中国大陆手机号会被遮蔽。请同时核对标注指南
-              {!sft ? "和标签" : ""}。
+              {!sft ? "、允许标签" : ""}。
+            </p>
+            <p>
+              {
+                "样本文本在发送前始终掩码可识别的邮箱、中国大陆手机号、IPv4 地址、带显式标签的凭据及授权头中的 Bearer 令牌。"
+              }
+              请人工核对标注指南{!sft ? "和标签" : ""}是否可以发送。
             </p>
             {sft && project.mapping?.context && (
               <p>单轮样本中，合并后的「{project.mapping.context}」上下文会随用户消息发送。</p>
@@ -775,7 +779,7 @@ export default function AiPanel({ project, call, refresh, onReview, gateway, act
             disabled={!canRun}
             onChange={(event) => setConsentedPlan(event.target.checked ? plan : null)}
           />{" "}
-          我已核对发送范围，这些字段可发往阿里百炼。
+          我已核对发送预览及标注指南{!sft ? "、标签" : ""}，确认这些字段可发往阿里百炼。
         </label>
         <div className="tw-toolbar">
           <button

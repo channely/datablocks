@@ -27,6 +27,8 @@ export const DEFAULT_RECIPE = Object.freeze({
   normalizeNewlines: true,
   redactEmail: false,
   redactPhone: false,
+  redactIpv4: false,
+  redactCredentials: false,
   minLength: 0,
   maxLength: 0,
 });
@@ -91,6 +93,15 @@ export function defaultMapping(template = DEFAULT_TEMPLATE, columns = []) {
 
 const EMAIL_PATTERN = /[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+/giu;
 const PHONE_PATTERN = /(?<![a-z0-9_])(?:\+86[ -]?)?1[3-9][0-9]{9}(?![a-z0-9_])/giu;
+const IPV4_PATTERN = /(?<![a-z0-9_.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![a-z0-9_]|\.[a-z0-9])/giu;
+const CREDENTIAL_LABEL = String.raw`(?:api[-_ ]?key|x-api-key|(?:access|refresh)[-_ ]?token|client[-_ ]?secret|secret[-_ ]?key|password|passwd|(?:openai|dashscope|anthropic)_api_key)`;
+const CREDENTIAL_VALUE = String.raw`"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|[^\s"'\x60,;，；。()\[\]{}<>|&、]+`;
+const CREDENTIAL_PATTERN = new RegExp(
+  String.raw`(?<![a-z0-9_.-])(?<prefix>(?<authQuote>["']?)authorization\k<authQuote>[ \t]*:[ \t]*(?<scheme>bearer[ \t]+)?|(?<labelQuote>["']?)${CREDENTIAL_LABEL}\k<labelQuote>[ \t]*[:=][ \t]*)(?<value>${CREDENTIAL_VALUE})`,
+  "giu",
+);
+const CREDENTIAL_MARKER = "[凭据]";
+const emptyRedactions = () => ({ email: 0, phone: 0, ipv4: 0, credentials: 0 });
 
 function normalizeText(value, recipe) {
   if (typeof value !== "string") return "";
@@ -101,7 +112,26 @@ function normalizeText(value, recipe) {
   return text;
 }
 
+function maskCredentials(text, redactions) {
+  return text.replace(CREDENTIAL_PATTERN, (match, ...captures) => {
+    const { prefix, authQuote, scheme, value } = captures.at(-1);
+    const quote = value[0] === '"' || value[0] === "'" ? value[0] : "";
+    const punctuation = quote ? "" : (value.match(/[.!?]+$/u)?.[0] ?? "");
+    let token = value.slice(quote.length, value.length - quote.length - punctuation.length);
+    let innerScheme = "";
+    if (authQuote !== undefined && !scheme) {
+      innerScheme = quote ? (token.match(/^[ \t]*bearer[ \t]+/iu)?.[0] ?? "") : "";
+      if (!innerScheme) return match;
+      token = token.slice(innerScheme.length);
+    }
+    if (!token.trim() || token === CREDENTIAL_MARKER) return match;
+    redactions.credentials += 1;
+    return `${prefix}${quote}${innerScheme}${CREDENTIAL_MARKER}${quote}${punctuation}`;
+  });
+}
+
 function redactText(text, recipe, redactions) {
+  if (recipe.redactCredentials) text = maskCredentials(text, redactions);
   if (recipe.redactEmail) {
     text = text.replace(EMAIL_PATTERN, () => {
       redactions.email += 1;
@@ -112,6 +142,16 @@ function redactText(text, recipe, redactions) {
     text = text.replace(PHONE_PATTERN, () => {
       redactions.phone += 1;
       return "[手机号]";
+    });
+  }
+  if (recipe.redactIpv4) {
+    text = text.replace(IPV4_PATTERN, (address) => {
+      const octets = address.split(".");
+      if (octets.some((octet) => Number(octet) > 255 || (octet.length > 1 && octet[0] === "0"))) {
+        return address;
+      }
+      redactions.ipv4 += 1;
+      return "[IPv4]";
     });
   }
   return text;
@@ -263,7 +303,7 @@ function processClassification(row, mapping, recipe, allowedLabels, redactions, 
   const input = cleanText(getField(row, mapping.text), recipe, redactions);
   const target = cleanText(getField(row, mapping.label), recipe, redactions);
   const labels = getAllowedLabels(allowedLabels)
-    .map((label) => cleanText(label, recipe, { email: 0, phone: 0 }))
+    .map((label) => cleanText(label, recipe, emptyRedactions()))
     .filter((label) => label.trim());
   checkInputLength(input.length, recipe, issues);
   if (!input.trim()) issues.push("分类文本为空或不是文本。");
@@ -364,7 +404,7 @@ export function processRow(
   { template = DEFAULT_TEMPLATE, mapping, recipe, allowedLabels } = {},
 ) {
   const issues = [];
-  const redactions = { email: 0, phone: 0 };
+  const redactions = emptyRedactions();
   if (row === null || typeof row !== "object" || Array.isArray(row)) {
     row = {};
     issues.push("数据记录必须是包含字段的对象。");

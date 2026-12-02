@@ -163,6 +163,77 @@ function groupLinks() {
   return { find, link };
 }
 
+const SUPERVISED_PROMPT_START = "datablocks-sft-supervised-prompt-v1";
+const trainsAssistant = (message) => message?.role === "assistant" && message.weight !== 0;
+
+function extendPrompt(key, { role, content }) {
+  return digestText(JSON.stringify([key, role, content]));
+}
+
+function earlierSupervisedPrompts(messages, visit) {
+  const last = messages.findLastIndex(
+    (message, index) => index < messages.length - 1 && trainsAssistant(message),
+  );
+  if (last < 0) return;
+
+  // Carry only the prior digest so longer conversations take linear work and space.
+  let key = SUPERVISED_PROMPT_START;
+  for (let index = 0; index < last; index += 1) {
+    const message = messages[index];
+    if (trainsAssistant(message)) visit(key);
+    key = extendPrompt(key, message);
+  }
+  visit(key);
+}
+
+function finalSupervisedPrompt(messages) {
+  if (!trainsAssistant(messages.at(-1))) return null;
+  let key = SUPERVISED_PROMPT_START;
+  for (let index = 0; index < messages.length - 1; index += 1) {
+    key = extendPrompt(key, messages[index]);
+  }
+  return key;
+}
+
+async function approvedSplitGroups(readApproved, isolateSft, signal) {
+  const baseCounts = new Map();
+  const earlier = new Map();
+  const links = groupLinks();
+  for await (const rows of readApproved()) {
+    checkAbort(signal);
+    for (const { splitGroup, value } of rows) {
+      baseCounts.set(splitGroup, (baseCounts.get(splitGroup) ?? 0) + 1);
+      if (isolateSft && value?.messages) {
+        earlierSupervisedPrompts(value.messages, (key) => {
+          const prior = earlier.get(key);
+          if (prior === undefined) earlier.set(key, splitGroup);
+          else links.link(prior, splitGroup);
+        });
+      }
+    }
+  }
+
+  if (earlier.size === 0) return { counts: baseCounts };
+
+  // Final prompts are already protected by exact-input review. This pass only
+  // matches them to earlier supervised turns in another approved conversation.
+  for await (const rows of readApproved()) {
+    checkAbort(signal);
+    for (const { splitGroup, value } of rows) {
+      const key = value?.messages && finalSupervisedPrompt(value.messages);
+      const prior = earlier.get(key);
+      if (prior !== undefined) links.link(prior, splitGroup);
+    }
+  }
+
+  const counts = new Map();
+  for (const [baseGroup, count] of baseCounts) {
+    const group = links.find(baseGroup);
+    counts.set(group, (counts.get(group) ?? 0) + count);
+  }
+  return { counts, resolveGroup: links.find };
+}
+
 const QA_EMPTY = { pass: 0, fail: 0, reworked: 0 };
 const AI_EMPTY = { inputTokens: 0, outputTokens: 0, totalTokens: 0, calls: 0, estimatedCost: 0 };
 
@@ -1235,39 +1306,32 @@ export function createTrainingEngine({ database } = {}) {
       throw issue("invalid_seed", "请提供有效的切分种子。");
     }
 
-    const groups = new Set();
-    let train = 0;
-    let validation = 0;
-    for await (const rows of scan(db, "processed", {
-      prefix: [projectId, project.recipeVersion, "approved"],
-      index: "status",
-      snapshot: project.snapshot,
-      projectId,
-    })) {
-      checkAbort(signal);
-      for (const row of rows) {
-        groups.add(row.splitGroup);
-        if (assignment(row.splitGroup, actualSeed, percent) === "train") train += 1;
-        else validation += 1;
-      }
-    }
-
-    let forcedTrain;
-    if (train === 0 && groups.size > 0) {
-      for (const group of groups) {
-        if (!forcedTrain || group < forcedTrain) forcedTrain = group;
-      }
-      for await (const rows of scan(db, "processed", {
+    const isolateSft = project.template === "sft";
+    const policy = isolateSft ? "source-and-supervised-prompt-v1" : "source-and-exact-input-v1";
+    const readApproved = () =>
+      scan(db, "processed", {
         prefix: [projectId, project.recipeVersion, "approved"],
         index: "status",
         snapshot: project.snapshot,
         projectId,
-      })) {
-        checkAbort(signal);
-        const moved = rows.filter((row) => row.splitGroup === forcedTrain).length;
-        train += moved;
-        validation -= moved;
+      });
+    const { counts, resolveGroup } = await approvedSplitGroups(readApproved, isolateSft, signal);
+    checkAbort(signal);
+    let train = 0;
+    let validation = 0;
+    for (const [group, count] of counts) {
+      if (assignment(group, actualSeed, percent) === "train") train += count;
+      else validation += count;
+    }
+
+    let forcedTrain;
+    if (train === 0 && counts.size > 0) {
+      for (const group of counts.keys()) {
+        if (!forcedTrain || group < forcedTrain) forcedTrain = group;
       }
+      const moved = counts.get(forcedTrain);
+      train += moved;
+      validation -= moved;
     }
     while (exportSessions.size >= 10) {
       exportSessions.delete(exportSessions.keys().next().value);
@@ -1280,6 +1344,7 @@ export function createTrainingEngine({ database } = {}) {
       seed: actualSeed,
       validationPercent: percent,
       forcedTrain,
+      resolveGroup,
     });
     const sample = project.qaSample;
     const sampledRows = sample ? await getSampleRows(db, project, sample) : [];
@@ -1287,11 +1352,12 @@ export function createTrainingEngine({ database } = {}) {
       snapshot,
       project: publicProject(project),
       split: {
+        policy,
         seed: actualSeed,
         validationPercent: percent,
         train,
         validation,
-        groups: groups.size,
+        groups: counts.size,
       },
       quality: {
         ...project.quality,
@@ -1322,10 +1388,11 @@ export function createTrainingEngine({ database } = {}) {
     })) {
       checkAbort(signal);
       for (const row of rows) {
+        const group = session.resolveGroup?.(row.splitGroup) ?? row.splitGroup;
         const partition =
-          row.splitGroup === session.forcedTrain
+          group === session.forcedTrain
             ? "train"
-            : assignment(row.splitGroup, session.seed, session.validationPercent);
+            : assignment(group, session.seed, session.validationPercent);
         if (partition === split && row.value) {
           const line = JSON.stringify(row.value);
           if (lines.length && characters + line.length > PAGE_CHARACTERS) {

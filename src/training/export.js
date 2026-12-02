@@ -193,7 +193,12 @@ export function buildManifest(info, files) {
       reworked: quality?.reworked ?? 0,
       sample: summarizeQualitySample(quality?.sample, groups, project.allowedLabels ?? []),
     },
-    split: { seed: split.seed, validationPercent: split.validationPercent, groups: split.groups },
+    split: {
+      seed: split.seed,
+      validationPercent: split.validationPercent,
+      groups: split.groups,
+      policy: split.policy,
+    },
     model: { provider: "bailian", models: project.aiModels ?? [], usage: project.aiUsage },
   };
 }

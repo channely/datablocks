@@ -123,7 +123,10 @@ export default function ExportPanel({ project, call, refresh }) {
     <section className="tw-panel tw-stack" aria-labelledby="training-delivery-title">
       <h2 id="training-delivery-title">训练数据交付</h2>
       <p className="tw-muted">
-        仅导出当前清洗版本中已审核通过的记录。同一来源组或共享重复输入的一组记录进入同一个数据集。
+        仅导出当前清洗版本中已审核通过的记录。
+        {project.template === "sft"
+          ? "同一来源组或共享训练提示的会话归入同一数据集。"
+          : "同一来源组或有相同输入的记录归入同一数据集。"}
       </p>
       <p>
         {ready
@@ -201,6 +204,13 @@ export default function ExportPanel({ project, call, refresh }) {
           </div>
         );
       })}
+      {visible && settings.validationPercent > 0 && visible.info.split.validation === 0 && (
+        <p className="tw-muted">
+          {visible.info.split.groups === 1
+            ? "当前记录都在同一个分组，本次全部进入训练集。"
+            : "当前切分种子下，各分组都进入训练集，本次验证集为空。"}
+        </p>
+      )}
       {operation && (
         <div className="tw-toolbar">
           <span role="status">

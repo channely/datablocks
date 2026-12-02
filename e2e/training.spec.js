@@ -257,6 +257,55 @@ test.describe("training workbench", () => {
     expect(consoleErrors).toEqual([]);
   });
 
+  test("keeps a supervised SFT prefix in one split without dropping either conversation", async ({
+    page,
+    consoleErrors,
+  }) => {
+    const short = [
+      { role: "user", content: "如何查虚构订单？" },
+      { role: "assistant", content: "打开示例订单页面。" },
+    ];
+    const long = [
+      ...short,
+      { role: "user", content: "接着要输入什么？" },
+      { role: "assistant", content: "填写虚构订单号。" },
+    ];
+    const input = [{ messages: short }, { messages: long }];
+
+    await openWorkbench(page);
+    await createProject(page, "合成多轮前缀隔离");
+    await importText(
+      page,
+      "supervised-prefix.jsonl",
+      input.map((record) => JSON.stringify(record)).join("\n"),
+    );
+    await expect(training(page, "import-summary")).toContainText("有效 2 条");
+    await training(page, "apply").click();
+    await training(page, "review").click();
+    await expect(training(page, "row")).toHaveCount(2);
+    for (const { content } of [short[0], long[2]]) {
+      await row(page, content).click();
+      await training(page, "approve").click();
+      await expect(row(page, content)).toHaveCount(0);
+    }
+
+    await training(page, "export").click();
+    await training(page, "export-seed").fill("1");
+    await training(page, "validation-percent").fill("50");
+    expect(asJsonl(await download(page, "train"))).toEqual(input);
+    const manifest = asJson(await download(page, "manifest"));
+    expect(manifest.counts).toMatchObject({
+      imported: 2,
+      approved: 2,
+      duplicate: 0,
+      conflict: 0,
+      train: 2,
+      validation: 0,
+    });
+    expect(manifest.split).toMatchObject({ groups: 1, seed: 1, validationPercent: 50 });
+    expect(consoleErrors).toEqual([]);
+  });
+
   test("keeps valid JSONL records around bad rows and restores a classification project", async ({
     page,
     consoleErrors,

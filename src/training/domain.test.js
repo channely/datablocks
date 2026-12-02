@@ -9,6 +9,8 @@ import {
   validateValue,
 } from "./domain";
 
+const redactionCounts = (matches) => ({ email: 0, phone: 0, ipv4: 0, credentials: 0, ...matches });
+
 describe("training field mapping", () => {
   it("detects aliases while retaining the exact source names", () => {
     expect(defaultMapping("sft", ["Prompt", " 回复 ", "source_id", " extra "])).toMatchObject({
@@ -131,7 +133,7 @@ describe("SFT records", () => {
     };
     const row = processRow(source, options);
     expect(row.input).toBe(input);
-    expect(row.redactions).toEqual({ email: 1, phone: 0 });
+    expect(row.redactions).toEqual(redactionCounts({ email: 1 }));
     expect(row.value).toBeNull();
     expect(row.issues).toContain(
       `清洗后输入长度为 ${input.length}，超过上限 ${input.length - 1}。`,
@@ -308,7 +310,7 @@ describe("single-turn preference records", () => {
       chosen: [assistant("优选答案 [邮箱]")],
       rejected: [assistant("对照答案")],
     });
-    expect(result.redactions).toEqual({ email: 2, phone: 0 });
+    expect(result.redactions).toEqual(redactionCounts({ email: 2 }));
   });
 
   it("leaves a mismatched branch blank even if its prompt becomes equal after masking", () => {
@@ -327,7 +329,7 @@ describe("single-turn preference records", () => {
       chosen: [assistant("正确答案")],
       rejected: [assistant("")],
     });
-    expect(result.redactions).toEqual({ email: 1, phone: 0 });
+    expect(result.redactions).toEqual(redactionCounts({ email: 1 }));
     const reviewed = validateValue(
       { ...result.draft, rejected: [assistant("更换后的答案")] },
       options,
@@ -418,9 +420,9 @@ describe("classification records", () => {
       recipe: { redactEmail: true, redactPhone: true },
     });
     expect(original.value.text).toBe(data.text);
-    expect(original.redactions).toEqual({ email: 0, phone: 0 });
+    expect(original.redactions).toEqual(redactionCounts());
     expect(masked.value.text).toBe("邮箱 [邮箱]，手机号 [手机号]。");
-    expect(masked.redactions).toEqual({ email: 1, phone: 1 });
+    expect(masked.redactions).toEqual(redactionCounts({ email: 1, phone: 1 }));
   });
 
   it("keeps a literal input group separate from a matching source ID", () => {
@@ -429,6 +431,83 @@ describe("classification records", () => {
     expect(processRow(input, options).groupKey).not.toBe(
       processRow({ ...input, source: input.text }, options).groupKey,
     );
+  });
+});
+
+describe("inferring text redactions from explicit indicators", () => {
+  it("keeps the extra rules disabled for existing recipes", () => {
+    const text =
+      '服务器 203.0.113.7。 Authorization: Bearer fixture-only; api_key="fixture example"';
+    const result = processRow({ user: text, assistant: "答复" });
+    expect(result.input).toBe(text);
+    expect(result.redactions).toEqual(redactionCounts());
+  });
+
+  it("masks valid IPv4 through ports, CIDR and punctuation while checking full octets", () => {
+    const result = processRow(
+      {
+        user: "源地址192.0.2.0/24，目的地 (203.0.113.7:8080)，另一个 198.51.100.255.",
+        assistant:
+          "保留 256.0.2.1、192.0.02.1、192.0.2.1.5、build192.0.2.1、192.0.2.1.example.test。",
+      },
+      { recipe: { redactIpv4: true } },
+    );
+    expect(result.input).toBe("源地址[IPv4]/24，目的地 ([IPv4]:8080)，另一个 [IPv4].");
+    expect(result.target).toBe(
+      "保留 256.0.2.1、192.0.02.1、192.0.2.1.5、build192.0.2.1、192.0.2.1.example.test。",
+    );
+    expect(result.redactions).toEqual(redactionCounts({ ipv4: 3 }));
+  });
+
+  it.each([
+    ["Authorization: Bearer fixture-only.token.", "Authorization: Bearer [凭据]."],
+    ['Authorization: "Bearer fixture-token"', 'Authorization: "Bearer [凭据]"'],
+    [
+      '{"Authorization": "Bearer fixture escaped \\"quote\\" with spaces"}',
+      '{"Authorization": "Bearer [凭据]"}',
+    ],
+    ['Authorization: Bearer "fixture with spaces"', 'Authorization: Bearer "[凭据]"'],
+    ['api_key = "fixture escaped \\"quote\\""', 'api_key = "[凭据]"'],
+    ["'client_secret': 'fixture value'", "'client_secret': '[凭据]'"],
+    ["DASHSCOPE_API_KEY=fixture-fake，", "DASHSCOPE_API_KEY=[凭据]，"],
+    ["X-API-Key: fixture-only; more", "X-API-Key: [凭据]; more"],
+    ["access_token=fixture-token&mode=offline", "access_token=[凭据]&mode=offline"],
+  ])("masks the value of an explicit label and retains its delimiters (%s)", (raw, expected) => {
+    const result = processRow(
+      { user: raw, assistant: "答复" },
+      { recipe: { redactCredentials: true } },
+    );
+    expect(result.input).toBe(expected);
+    expect(result.redactions).toEqual(redactionCounts({ credentials: 1 }));
+  });
+
+  it("requires an explicit label boundary and supported separator", () => {
+    const text =
+      "api_key was set; not_password=fixture; dotted.api_key=fixture; Authorization: Basic fixture; Bearer fixture";
+    const result = processRow(
+      { user: text, assistant: "答复" },
+      { recipe: { redactCredentials: true } },
+    );
+    expect(result.input).toBe(text);
+    expect(result.redactions).toEqual(redactionCounts());
+  });
+
+  it("counts overlapping values once and preserves redacted output during revalidation", () => {
+    const recipe = { redactCredentials: true, redactIpv4: true, redactEmail: true };
+    const cleaned = processRow(
+      {
+        user: 'api_key="fixture 203.0.113.7 demo@example.test"；单独地址 192.0.2.4',
+        assistant: "Authorization: Bearer fixture-only。",
+      },
+      { recipe },
+    );
+    expect(cleaned.input).toBe('api_key="[凭据]"；单独地址 [IPv4]');
+    expect(cleaned.target).toBe("Authorization: Bearer [凭据]。");
+    expect(cleaned.redactions).toEqual(redactionCounts({ ipv4: 1, credentials: 2 }));
+
+    const repeated = validateValue(cleaned.value, { recipe });
+    expect(repeated.value).toEqual(cleaned.value);
+    expect(repeated.redactions).toEqual(redactionCounts());
   });
 });
 

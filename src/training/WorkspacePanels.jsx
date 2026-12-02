@@ -51,13 +51,15 @@ const importStatus = {
   cancelled: "已取消",
   failed: "导入失败",
 };
-const recipeLabels = {
-  trim: "清除首尾空白",
-  normalizeUnicode: "Unicode 规范化",
-  normalizeNewlines: "统一换行",
-  redactEmail: "掩码邮箱",
-  redactPhone: "掩码中国大陆手机号",
-};
+const recipeOptions = [
+  ["trim", "清除首尾空白"],
+  ["normalizeUnicode", "Unicode 规范化"],
+  ["normalizeNewlines", "统一换行"],
+  ["redactEmail", "掩码邮箱"],
+  ["redactPhone", "掩码中国大陆手机号"],
+  ["redactIpv4", "掩码 IPv4 地址", "training-redact-ipv4"],
+  ["redactCredentials", "掩码带标签的凭据和授权头令牌", "training-redact-credentials"],
+];
 const fmt = (n = 0) => (Number(n) || 0).toLocaleString("zh-CN");
 const feedback = (message) =>
   message && (
@@ -337,6 +339,8 @@ function DataProfile({ project, call, mapping, recipe, disabled }) {
     view === "raw" ? recipe : null,
   ]);
   const profile = report?.fingerprint === fingerprint ? report.profile : null;
+  const redactions = profile?.redactions;
+  const hasRedactions = redactions && Object.values(redactions).some((matches) => matches > 0);
 
   async function calculate() {
     setLoading(true);
@@ -440,10 +444,13 @@ function DataProfile({ project, call, mapping, recipe, disabled }) {
                 </ul>
               </details>
             )}
-            {(profile.redactions?.email > 0 || profile.redactions?.phone > 0) && (
+            {hasRedactions && (
               <p className="tw-muted">
-                掩码邮箱 {fmt(profile.redactions.email)} 处 · 手机号 {fmt(profile.redactions.phone)}{" "}
-                处
+                掩码邮箱 {fmt(redactions.email)} 处 · 手机号 {fmt(redactions.phone)} 处 ·{" "}
+                <span data-testid="training-redactions-ipv4">IPv4 {fmt(redactions.ipv4)} 处</span> ·{" "}
+                <span data-testid="training-redactions-credentials">
+                  凭据 {fmt(redactions.credentials)} 处
+                </span>
               </p>
             )}
           </div>
@@ -595,10 +602,11 @@ export function Preparation({ project, call, busy, onImport, onApply, onReview, 
           <h2>清洗配方</h2>
         </div>
         <div className="tw-checks">
-          {Object.entries(recipeLabels).map(([key, label]) => (
+          {recipeOptions.map(([key, label, testId]) => (
             <label key={key}>
               <input
                 type="checkbox"
+                data-testid={testId}
                 checked={Boolean(recipe[key])}
                 onChange={(event) => {
                   setRecipeDraft({ ...recipe, [key]: event.target.checked });

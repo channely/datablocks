@@ -1,5 +1,6 @@
 const MAX_TRACKED_LABELS = 100;
 const MAX_TRACKED_LABEL_LENGTH = 256;
+const REDACTION_FIELDS = ["email", "phone", "ipv4", "credentials"];
 const PROFILE_FIELDS = {
   sft: ["user", "context", "assistant", "system", "messages", "group"],
   classification: ["text", "label", "group"],
@@ -12,7 +13,7 @@ export function createTextProfile() {
     empty: 0,
     labels: new Map(),
     otherLabels: 0,
-    redactions: { email: 0, phone: 0 },
+    redactions: { email: 0, phone: 0, ipv4: 0, credentials: 0 },
   };
 }
 
@@ -28,8 +29,9 @@ export function addToTextProfile(profile, row, template) {
   ) {
     profile.empty += 1;
   }
-  profile.redactions.email += row.redactions.email;
-  profile.redactions.phone += row.redactions.phone;
+  for (const key of REDACTION_FIELDS) {
+    profile.redactions[key] += row.redactions?.[key] ?? 0;
+  }
   if (template !== "classification" || !row.target) return;
 
   const current = profile.labels.get(row.target);

@@ -572,6 +572,109 @@ test.describe("training workbench", () => {
     expect(consoleErrors).toEqual([]);
   });
 
+  test("masks synthetic IPv4 and credentials in AI previews, requests and opt-in local exports", async ({
+    page,
+    consoleErrors,
+  }) => {
+    await page.route("**/*", (route) => {
+      const { hostname } = new URL(route.request().url());
+      return hostname === "localhost" || hostname === "127.0.0.1"
+        ? route.fallback()
+        : route.abort();
+    });
+    await page.route(`${api}/**`, (route) => route.abort());
+    const requests = [];
+    await page.route(`${api}/annotate`, (route) => {
+      const payload = route.request().postDataJSON();
+      requests.push(payload);
+      return route.fulfill({
+        json: {
+          format: "sft",
+          model: "qwen-plus",
+          suggestions: payload.rows.map(({ id }) => ({ id, answer: "合成建议。", reason: "测试" })),
+          usage: { inputTokens: 30, outputTokens: 20, totalTokens: 50 },
+        },
+      });
+    });
+
+    const messages = [
+      {
+        role: "system",
+        content: "历史地址 198.51.100.4；Authorization: Bearer fixture-only-history",
+      },
+      {
+        role: "user",
+        content:
+          '示例请求来自 192.0.2.10，api_key="fixture-only-demo-value"，Authorization: Bearer fixture-only-bearer。',
+      },
+      {
+        role: "assistant",
+        content: '示例回复引用 203.0.113.8 和 api_key="fixture-only-target"。',
+      },
+    ];
+    const originals = [
+      "192.0.2.10",
+      "198.51.100.4",
+      "203.0.113.8",
+      "fixture-only-demo-value",
+      "fixture-only-bearer",
+      "fixture-only-history",
+      "fixture-only-target",
+    ];
+    const expectMasked = (value) => {
+      for (const original of originals) expect(value).not.toContain(original);
+      expect(value.match(/\[IPv4\]/gu) ?? []).toHaveLength(3);
+      expect(value.match(/\[凭据\]/gu) ?? []).toHaveLength(4);
+    };
+
+    await openWorkbench(page, mockGateway);
+    await createProject(page, "合成敏感字段保护验证");
+    await importText(page, "synthetic-privacy.jsonl", JSON.stringify({ messages }));
+    await expect(training(page, "redact-ipv4")).not.toBeChecked();
+    await expect(training(page, "redact-credentials")).not.toBeChecked();
+    await training(page, "apply").click();
+    await training(page, "ai").click();
+    await training(page, "ai-token").fill(mockToken);
+    await page.getByRole("checkbox", { name: "包含此前的系统与多轮对话上下文" }).check();
+    await page.getByRole("checkbox", { name: "包含现有参考回复，用于修订" }).check();
+    const preview = page.getByRole("textbox", { name: "第一条发送预览" });
+    await expect(preview).toHaveValue(/existingAssistant/u);
+    const previewText = await preview.inputValue();
+    expectMasked(previewText);
+    expect(JSON.parse(previewText)).toMatchObject({
+      messages: [{ role: "system" }, { role: "user" }],
+      existingAssistant: expect.stringContaining("[IPv4]"),
+    });
+    expect(requests).toHaveLength(0);
+
+    await training(page, "ai-confirm").check();
+    await training(page, "ai-run").click();
+    await expect(training(page, "ai-progress")).toContainText(/已完成 · 已保存 1\/1/);
+    expect(requests).toHaveLength(1);
+    expect(requests[0].rows[0].text).toBe(previewText);
+    expectMasked(JSON.stringify(requests[0]));
+
+    await training(page, "prep").click();
+    await training(page, "view-raw").click();
+    await expect(training(page, "table")).toContainText("fixture-only-demo-value");
+    await training(page, "redact-ipv4").check();
+    await training(page, "redact-credentials").check();
+    await training(page, "apply").click();
+    await training(page, "review").click();
+    await row(page, "示例请求来自").click();
+    await training(page, "approve").click();
+    await expect(row(page, "示例请求来自")).toHaveCount(0);
+    await training(page, "export").click();
+    await training(page, "validation-percent").fill("0");
+    const exported = asJsonl(await download(page, "train"));
+    expect(exported).toHaveLength(1);
+    expect(exported[0].messages.map(({ role }) => role)).toEqual(["system", "user", "assistant"]);
+    expectMasked(JSON.stringify(exported[0]));
+    const manifest = asJson(await download(page, "manifest"));
+    expect(manifest.project.recipe).toMatchObject({ redactIpv4: true, redactCredentials: true });
+    expect(consoleErrors).toEqual([]);
+  });
+
   test("keeps mocked AI suggestions pending until a person applies and approves them", async ({
     page,
     consoleErrors,

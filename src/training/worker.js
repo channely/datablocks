@@ -1129,7 +1129,13 @@ export function createTrainingEngine({ database } = {}) {
     const options = settings(project);
     const safeOptions = {
       ...options,
-      recipe: { ...options.recipe, redactEmail: true, redactPhone: true },
+      recipe: {
+        ...options.recipe,
+        redactEmail: true,
+        redactPhone: true,
+        redactIpv4: true,
+        redactCredentials: true,
+      },
     };
     function select(row) {
       if (

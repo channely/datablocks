@@ -605,6 +605,62 @@ describe("training data workflow", () => {
     expect((await secondEngine.run("getAiJobs", { projectId }))[0].status).toBe("interrupted");
   });
 
+  it("forces provider sample masks for IPv4 and credentials and profiles old rows", async () => {
+    const { database, engine, create } = setup();
+    const { id: projectId } = await create();
+    const sampleBearer = "training-fake-credential-sample-a";
+    const sampleKey = "training-fake-credential-sample-b";
+    const firstAddress = "198.51.100.8";
+    const secondAddress = "192.0.2.7";
+    const original = {
+      messages: [
+        user(`示例请求 Authorization: Bearer ${sampleBearer}`),
+        { role: "assistant", content: `该示例使用 ${firstAddress}` },
+        user(`需要复核 ${secondAddress} 的连接记录`),
+        { role: "assistant", content: `参考答案包含 api_key=${sampleKey}` },
+      ],
+    };
+    await engine.run("importFile", { projectId, file: jsonl(lines([original])) });
+    const cleaned = await engine.run("applyRecipe", { projectId });
+    expect(cleaned.profile.redactions).toEqual({ email: 0, phone: 0, ipv4: 0, credentials: 0 });
+    const localRow = (await engine.run("listRows", { projectId })).rows[0];
+    expect(localRow.original).toEqual(original);
+    expect(localRow.value).toEqual(original);
+
+    const {
+      rows: [selected],
+    } = await engine.run("selectAiRows", { projectId });
+    const providerSample = `${selected.text}\n${selected.targetText}`;
+    for (const value of [sampleBearer, sampleKey, firstAddress, secondAddress]) {
+      expect(providerSample).not.toContain(value);
+    }
+    expect(JSON.parse(selected.text).map(({ content }) => content)).toEqual([
+      expect.stringContaining("[凭据]"),
+      expect.stringContaining("[IPv4]"),
+      expect.stringContaining("[IPv4]"),
+    ]);
+    expect(selected.targetText).toContain("[凭据]");
+    expect(selected.redactions).toEqual({ email: 0, phone: 0, ipv4: 2, credentials: 2 });
+
+    const db = await openTrainingDb(database);
+    const stored = await getRecord(db, "processed", [projectId, cleaned.recipeVersion, 1]);
+    await writeRecords(db, "processed", [{ ...stored, redactions: { email: 1, phone: 2 } }]);
+    db.close();
+    const reopened = createTrainingEngine({ database });
+    const legacy = await reopened.run("profile", { projectId, view: "processed" });
+    expect(legacy.redactions).toEqual({ email: 1, phone: 2, ipv4: 0, credentials: 0 });
+
+    const masked = await reopened.run("applyRecipe", {
+      projectId,
+      recipe: { redactIpv4: true, redactCredentials: true },
+    });
+    expect(masked.profile.redactions).toEqual({ email: 0, phone: 0, ipv4: 2, credentials: 2 });
+    const maskedRow = (await reopened.run("listRows", { projectId })).rows[0];
+    expect(maskedRow.original).toEqual(original);
+    expect(maskedRow.input).toContain("[IPv4]");
+    expect(maskedRow.target).toContain("[凭据]");
+  });
+
   it("resumes the original AI job and excludes already completed records", async () => {
     const { database, engine, create } = setup("classification");
     const { id: projectId } = await create();
@@ -744,7 +800,7 @@ describe("training data workflow", () => {
     expect(JSON.parse(selected.rows[0].text)).toEqual([
       user("概述会话\n\n虚构联系方式 [邮箱] 或 [手机号]"),
     ]);
-    expect(selected.rows[0].redactions).toEqual({ email: 1, phone: 1 });
+    expect(selected.rows[0].redactions).toMatchObject({ email: 1, phone: 1 });
 
     const approved = { messages: [user(userContent), { role: "assistant", content: "批准答案" }] };
     const review = await engine.run("reviewRow", {

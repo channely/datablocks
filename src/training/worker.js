@@ -5,6 +5,7 @@ import {
   MISSING_PREFERENCE_CHOSEN_ISSUE,
   MISSING_PREFERENCE_REJECTED_ISSUE,
   defaultMapping,
+  hasUnsupportedSftToolMessages,
   hashString,
   processRow,
   validateValue,
@@ -850,11 +851,15 @@ export function createTrainingEngine({ database } = {}) {
       const unresolvedContext =
         row.issues.includes(INVALID_SFT_CONTEXT_ISSUE) &&
         !(parsed?.value && inputHash !== invalidContextInputHash);
+      // Plain-text drafts omit tool metadata, so a source issue cannot be resolved by editing a draft.
+      const unsupportedTools = hasUnsupportedSftToolMessages(row.issues);
       let issues = parsed?.issues ?? row.issues;
+      if (unsupportedTools && parsed) issues = [...new Set([...row.issues, ...issues])];
       if (unresolvedContext && !issues.includes(INVALID_SFT_CONTEXT_ISSUE)) {
         issues = [...issues, INVALID_SFT_CONTEXT_ISSUE];
       }
-      const nextValue = unresolvedContext ? null : parsed ? parsed.value : row.value;
+      const draftValue = parsed ? parsed.value : row.value;
+      const nextValue = unresolvedContext || unsupportedTools ? null : draftValue;
       if (decision === "approved" && !nextValue) {
         throw issue("row_invalid", issues.join(" ") || "请修复这条记录。");
       }
@@ -1148,7 +1153,8 @@ export function createTrainingEngine({ database } = {}) {
       if (
         !row ||
         ["approved", "rejected", "duplicate"].includes(row.status) ||
-        row.issues.includes(INVALID_SFT_CONTEXT_ISSUE)
+        row.issues.includes(INVALID_SFT_CONTEXT_ISSUE) ||
+        hasUnsupportedSftToolMessages(row.issues)
       ) {
         return;
       }

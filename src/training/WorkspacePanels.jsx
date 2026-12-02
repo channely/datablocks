@@ -15,7 +15,7 @@ import {
   WandSparkles,
   X,
 } from "lucide-react";
-import { DEFAULT_RECIPE, INVALID_SFT_CONTEXT_ISSUE } from "./domain";
+import { DEFAULT_RECIPE, INVALID_SFT_CONTEXT_ISSUE, hasUnsupportedSftToolMessages } from "./domain";
 
 const PAGE_SIZE = 50;
 const dataStatus = {
@@ -34,7 +34,7 @@ const mappingLabels = {
   context: "参考上下文（可选）",
   assistant: "参考答案",
   system: "系统消息",
-  messages: "多轮 messages",
+  messages: "多轮对话",
   text: "文本",
   label: "标签",
   prompt: "提示词",
@@ -592,7 +592,7 @@ export function Preparation({ project, call, busy, onImport, onApply, onReview, 
             {preference
               ? "为同一提示词映射两条不同的答案，审核时可交换偏好顺序。"
               : !classification &&
-                "参考上下文附加到用户输入末尾。多轮 messages 有值时优先使用完整对话。"}
+                "参考上下文附加到用户输入末尾。多轮列有值时优先使用完整对话，支持纯文本 messages 和 ShareGPT conversations（from / value）。"}
           </p>
         </section>
       </div>
@@ -760,6 +760,32 @@ function editedValue(template, row, target, rejectedTarget) {
   return { messages };
 }
 
+const conversationRoles = new Map([
+  ["system", "系统"],
+  ["user", "用户"],
+  ["assistant", "助手"],
+]);
+
+function SftConversation({ messages }) {
+  if (!messages?.length) return null;
+  return (
+    <details className="tw-details" data-testid="training-sft-conversation">
+      <summary data-testid="training-sft-conversation-toggle">完整对话（清洗结果）</summary>
+      <ol className="tw-stack">
+        {messages.map(({ role, content, weight }, index) => (
+          // Positions identify turns in this read-only transcript.
+          // eslint-disable-next-line @eslint-react/no-array-index-key
+          <li key={index}>
+            <strong>{conversationRoles.get(role) ?? (role || "未知角色")}</strong>
+            {role === "assistant" && <small className="tw-muted"> · 训练权重 {weight ?? 1}</small>}
+            <p className="tw-record-text">{content || "空消息"}</p>
+          </li>
+        ))}
+      </ol>
+    </details>
+  );
+}
+
 function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
   const [target, setTarget] = useState(row.target || "");
   const [rejectedTarget, setRejectedTarget] = useState(row.rejectedText || "");
@@ -773,9 +799,11 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
   const suggestionIsCurrent =
     row.suggestion?.rubricVersion == null || row.suggestion.rubricVersion === rubricVersion;
   const invalidContext = row.issues?.includes(INVALID_SFT_CONTEXT_ISSUE);
+  const unsupportedTools = template === "sft" && hasUnsupportedSftToolMessages(row.issues ?? []);
   const canApprove =
     !busy &&
     !invalidContext &&
+    !unsupportedTools &&
     Boolean(preferred) &&
     (!preference || (Boolean(counterpart) && !equalPair)) &&
     Boolean(row.input) &&
@@ -804,6 +832,9 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
         <h3>{preference ? "清洗后的提示词" : "清洗后的输入"}</h3>
         <p className="tw-record-text">{row.input || "缺少可用文本"}</p>
       </div>
+      {template === "sft" && (
+        <SftConversation messages={row.value?.messages ?? row.draft?.messages} />
+      )}
       <details className="tw-details">
         <summary>来源与原始记录</summary>
         <div>
@@ -816,6 +847,7 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
       </details>
       {row.issues?.length > 0 && <p className="tw-alert">{row.issues.join("、")}</p>}
       {invalidContext && <p className="tw-muted">请更正源数据，使用文本上下文重新清洗后再审核。</p>}
+      {unsupportedTools && <p className="tw-muted">请将源记录改为纯文本对话，再重新导入和清洗。</p>}
       {!preference && suggestionValue && (
         <div className="tw-suggestion" data-testid="training-ai-suggestion">
           <h3>{suggestionIsCurrent ? "百炼建议" : "历史百炼建议"}</h3>

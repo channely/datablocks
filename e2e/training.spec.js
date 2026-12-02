@@ -563,6 +563,78 @@ test.describe("training workbench", () => {
     expect(consoleErrors).toEqual([]);
   });
 
+  test("keeps all ShareGPT turns in review and export while blocking unsupported source roles", async ({
+    page,
+    consoleErrors,
+  }) => {
+    await page.route(`${api}/**`, (route) => route.abort());
+    const first = [
+      { from: "system", value: "只处理虚构服务。" },
+      { from: "human", value: "怎样创建虚构工单？" },
+      { from: "gpt", value: "请先打开演示表单。" },
+      { from: "human", value: "应该填写哪些示例字段？" },
+      { from: "gpt", value: "填写示例标题和说明。" },
+    ];
+    const second = [
+      { from: "human", value: "在哪里修改演示通知？" },
+      { from: "gpt", value: "打开虚构通知设置。" },
+    ];
+    const unsupported = [
+      { from: "human", value: "读取虚构设备状态。" },
+      { from: "tool", value: "模拟工具文本。" },
+      { from: "observation", value: "模拟观察文本。" },
+      { from: "gpt", value: "这只是示例状态。" },
+    ];
+    const records = [first, second, unsupported].map((conversations) => ({ conversations }));
+
+    await openWorkbench(page);
+    await createProject(page, "合成 ShareGPT 会话");
+    await importText(page, "synthetic-sharegpt.json", JSON.stringify(records));
+    await expect(training(page, "import-summary")).toContainText("有效 3 条");
+    await expect(training(page, "map-messages")).toHaveValue("conversations");
+    await training(page, "apply").click();
+    await training(page, "review").click();
+
+    const status = training(page, "status-filter");
+    await status.selectOption("invalid");
+    await expect(training(page, "table")).toHaveAttribute("aria-busy", "false");
+    await expect(training(page, "row")).toHaveCount(1);
+    await training(page, "row").click();
+    await training(page, "target").fill("仅替换最终的示例回答。");
+    await expect(training(page, "approve")).toBeDisabled();
+
+    await status.selectOption("pending");
+    await expect(training(page, "row")).toHaveCount(2);
+    const multiTurn = row(page, first[3].value);
+    await multiTurn.click();
+    const transcript = training(page, "sft-conversation");
+    await training(page, "sft-conversation-toggle").click();
+    for (const { value } of first) await expect(transcript).toContainText(value);
+    const rendered = await transcript.innerText();
+    const offsets = first.map(({ value }) => rendered.indexOf(value));
+    expect(offsets.every((offset) => offset >= 0)).toBe(true);
+    expect(offsets).toEqual([...offsets].sort((left, right) => left - right));
+    await training(page, "approve").click();
+    await expect(multiTurn).toHaveCount(0);
+
+    const singleTurn = row(page, second[0].value);
+    await singleTurn.click();
+    await training(page, "approve").click();
+    await expect(singleTurn).toHaveCount(0);
+    await training(page, "export").click();
+    await training(page, "validation-percent").fill("0");
+    const roles = { system: "system", human: "user", gpt: "assistant" };
+    expect(asJsonl(await download(page, "train"))).toEqual(
+      [first, second].map((conversation) => ({
+        messages: conversation.map(({ from, value }) => ({ role: roles[from], content: value })),
+      })),
+    );
+    const manifest = asJson(await download(page, "manifest"));
+    expect(manifest.project.mapping.messages).toBe("conversations");
+    expect(manifest.counts).toMatchObject({ imported: 3, approved: 2, invalid: 1, train: 2 });
+    expect(consoleErrors).toEqual([]);
+  });
+
   test("reviews flat and conversational preferences and exports canonical DPO pairs", async ({
     page,
     consoleErrors,

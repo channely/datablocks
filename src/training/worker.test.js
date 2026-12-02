@@ -2,7 +2,7 @@
 import "fake-indexeddb/auto";
 import { describe, expect, it } from "vitest";
 import { createTrainingEngine } from "./worker.js";
-import { INVALID_SFT_CONTEXT_ISSUE } from "./domain.js";
+import { INVALID_SFT_CONTEXT_ISSUE, hasUnsupportedSftToolMessages } from "./domain.js";
 import { getRecord, openTrainingDb, writeRecords } from "./db.js";
 import { createSha256 } from "./sha256.js";
 import { createHash, randomBytes } from "node:crypto";
@@ -1006,6 +1006,136 @@ describe("training data workflow", () => {
       value: { messages },
     });
     expect(reviewed.row.value).toEqual({ messages });
+  });
+
+  it("imports ShareGPT with native messages, deduplicates exact content, and preserves weights", async () => {
+    const { engine, create } = setup();
+    const { id: projectId } = await create();
+    const short = {
+      source: "来源甲",
+      conversations: [
+        { from: "human", value: " 查找 cafe\u0301 工单 " },
+        { from: "gpt", value: " 查看账户记录 " },
+      ],
+    };
+    const duplicate = {
+      source: "来源乙",
+      messages: [user("查找 café 工单"), { role: "assistant", content: "查看账户记录" }],
+    };
+    const followup = {
+      source: "来源乙",
+      conversations: [
+        { from: "system", value: "工作台帮助" },
+        { from: "human", value: "启动复核" },
+        { from: "gpt", value: "打开工单", weight: 0 },
+        { from: "human", value: "怎样结束复核？" },
+        { from: "gpt", value: "从当前工单提交结果" },
+      ],
+    };
+    await engine.run("importFile", { projectId, file: jsonl(lines([short, duplicate, followup])) });
+    const raw = await engine.run("listRows", { projectId, view: "raw" });
+    expect(raw.rows.map(({ original }) => original)).toEqual([short, duplicate, followup]);
+    const project = await engine.run("applyRecipe", { projectId });
+    expect(project.counts).toMatchObject({ pending: 2, duplicate: 1 });
+    const pending = await engine.run("listRows", { projectId, status: "pending" });
+    expect(pending.rows.map(({ ordinal }) => ordinal)).toEqual([1, 3]);
+    for (const row of pending.rows) {
+      await engine.run("reviewRow", {
+        projectId,
+        rowId: row.id,
+        decision: "approved",
+        value: row.draft,
+      });
+    }
+
+    const { snapshot, split } = await engine.run("exportInfo", {
+      projectId,
+      validationPercent: 50,
+    });
+    expect(split).toMatchObject({ groups: 1, train: 2, validation: 0 });
+    const delivered = await readExportPages(engine, projectId, snapshot, "train");
+    expect(delivered).toEqual([
+      { messages: duplicate.messages },
+      {
+        messages: [
+          { role: "system", content: "工作台帮助" },
+          user("启动复核"),
+          { role: "assistant", content: "打开工单", weight: 0 },
+          user("怎样结束复核？"),
+          { role: "assistant", content: "从当前工单提交结果" },
+        ],
+      },
+    ]);
+  });
+
+  it("keeps tool-call sources out of approval and AI when a plain-text draft is edited", async () => {
+    const { database, engine, create } = setup();
+    const { id: projectId } = await create();
+    const toolCalls = [{ id: "fixture-only" }];
+    const canonical = {
+      messages: [
+        user("查看第一条记录"),
+        { role: "assistant", content: "已收到第一条问题", tool_calls: toolCalls },
+      ],
+    };
+    const shareGpt = {
+      conversations: [
+        { from: "human", value: "查看第二条记录" },
+        { from: "gpt", value: "已收到第二条问题", tool_calls: toolCalls },
+      ],
+    };
+    const control = { messages: [user("普通问题"), assistant("普通回答")] };
+    await engine.run("importFile", {
+      projectId,
+      file: jsonl(lines([canonical, shareGpt, control])),
+    });
+    const project = await engine.run("applyRecipe", { projectId });
+    expect(project.counts).toMatchObject({ invalid: 2, pending: 1 });
+    const invalid = await engine.run("listRows", { projectId, status: "invalid" });
+    expect(invalid.rows.map(({ original }) => original)).toEqual([canonical, shareGpt]);
+    for (const row of invalid.rows) {
+      expect(hasUnsupportedSftToolMessages(row.issues)).toBe(true);
+      const value = {
+        messages: [...row.draft.messages.slice(0, -1), assistant("改写后的纯文本答案")],
+      };
+      await expect(
+        engine.run("reviewRow", { projectId, rowId: row.id, decision: "approved", value }),
+      ).rejects.toMatchObject({ code: "row_invalid" });
+      const { row: rejected } = await engine.run("reviewRow", {
+        projectId,
+        rowId: row.id,
+        decision: "rejected",
+        value,
+      });
+      expect(rejected.issues).toEqual(row.issues);
+      expect(rejected.value).toBeNull();
+    }
+
+    const reopened = createTrainingEngine({ database });
+    for (const row of invalid.rows) {
+      const { row: pending } = await reopened.run("reviewRow", {
+        projectId,
+        rowId: row.id,
+        decision: "pending",
+      });
+      expect(pending.issues).toEqual(row.issues);
+      expect(pending.value).toBeNull();
+      await expect(
+        reopened.run("reviewRow", {
+          projectId,
+          rowId: row.id,
+          decision: "approved",
+          value: pending.draft,
+        }),
+      ).rejects.toMatchObject({ code: "row_invalid" });
+    }
+    const selection = await reopened.run("selectAiRows", { projectId, rowIds: [1, 2, 3] });
+    expect(selection.rows.map(({ id }) => id)).toEqual(["3"]);
+    await reopened.run("reviewRow", { projectId, rowId: 3, decision: "approved" });
+    const { snapshot } = await reopened.run("exportInfo", { projectId, validationPercent: 0 });
+    expect(await readExportPages(reopened, projectId, snapshot, "train")).toEqual([
+      { messages: [user("普通问题"), { role: "assistant", content: "普通回答" }] },
+    ]);
   });
 
   it("keeps malformed context out of AI and delivery after answer-only edits", async () => {

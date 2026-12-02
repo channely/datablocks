@@ -306,6 +306,66 @@ test.describe("training workbench", () => {
     expect(consoleErrors).toEqual([]);
   });
 
+  test("imports Alpaca instruction and optional input without treating distinct contexts as conflicts", async ({
+    page,
+    consoleErrors,
+  }) => {
+    const instruction = "根据输入给出工单分类。";
+    const records = [
+      { instruction, input: "示例包裹没有收到。", output: "物流" },
+      { instruction, input: "无法重置演示账号密码。", output: "账户" },
+      { instruction, input: "", output: "请提供工单内容。" },
+    ];
+
+    await openWorkbench(page);
+    await createProject(page, "虚构 Alpaca 工单");
+    await importText(
+      page,
+      "alpaca-format.jsonl",
+      records.map((record) => JSON.stringify(record)).join("\n"),
+    );
+    await expect(training(page, "import-summary")).toContainText("有效 3 条");
+    await expect(training(page, "map-user")).toHaveValue("instruction");
+    await expect(training(page, "map-context")).toHaveValue("input");
+    await expect(training(page, "map-assistant")).toHaveValue("output");
+    await training(page, "apply").click();
+    await training(page, "review").click();
+
+    const status = training(page, "status-filter");
+    await status.selectOption("conflict");
+    await expect(training(page, "table")).toHaveAttribute("aria-busy", "false");
+    await expect(training(page, "row")).toHaveCount(0);
+    await status.selectOption("pending");
+    await expect(training(page, "row")).toHaveCount(3);
+    for (const { input, output } of records) {
+      const match = row(page, input || output);
+      await match.click();
+      await expect(training(page, "target")).toHaveValue(output);
+      await training(page, "approve").click();
+      await expect(match).toHaveCount(0);
+    }
+
+    await training(page, "export").click();
+    await training(page, "validation-percent").fill("0");
+    const exported = asJsonl(await download(page, "train"));
+    const manifest = asJson(await download(page, "manifest"));
+    expect(exported).toEqual(
+      records.map(({ input, output }) => ({
+        messages: [
+          { role: "user", content: input ? `${instruction}\n\n${input}` : instruction },
+          { role: "assistant", content: output },
+        ],
+      })),
+    );
+    expect(manifest.project.mapping).toMatchObject({
+      user: "instruction",
+      context: "input",
+      assistant: "output",
+    });
+    expect(manifest.counts).toMatchObject({ approved: 3, conflict: 0, duplicate: 0, train: 3 });
+    expect(consoleErrors).toEqual([]);
+  });
+
   test("keeps valid JSONL records around bad rows and restores a classification project", async ({
     page,
     consoleErrors,

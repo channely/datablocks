@@ -697,6 +697,9 @@ export default function AiPanel({ project, call, refresh, onReview, gateway, act
               。样本文本中可识别的邮箱和中国大陆手机号会被遮蔽。请同时核对标注指南
               {!sft ? "和标签" : ""}。
             </p>
+            {sft && project.mapping?.context && (
+              <p>单轮样本中，合并后的「{project.mapping.context}」上下文会随用户消息发送。</p>
+            )}
           </div>
         </div>
         {firstSample && (

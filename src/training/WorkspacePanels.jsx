@@ -14,7 +14,7 @@ import {
   WandSparkles,
   X,
 } from "lucide-react";
-import { DEFAULT_RECIPE } from "./domain";
+import { DEFAULT_RECIPE, INVALID_SFT_CONTEXT_ISSUE } from "./domain";
 
 const PAGE_SIZE = 50;
 const dataStatus = {
@@ -30,6 +30,7 @@ const mappingLabels = {
   source: "来源组",
   group: "来源组",
   user: "用户输入",
+  context: "参考上下文（可选）",
   assistant: "参考答案",
   system: "系统消息",
   messages: "多轮 messages",
@@ -398,7 +399,10 @@ function DataProfile({ project, call, mapping, recipe, disabled }) {
             <ul className="tw-profile-list">
               {profile.missing.map(({ field, column, count }) => (
                 <li key={field}>
-                  <span>{column || mappingLabels[field] || field}</span>
+                  <span>
+                    {column || mappingLabels[field] || field}
+                    {field === "context" && column && "（可选）"}
+                  </span>
                   <strong>{fmt(count)}</strong>
                 </li>
               ))}
@@ -442,7 +446,7 @@ export function Preparation({ project, call, busy, onImport, onApply, onReview, 
   const classification = project.template === "classification";
   const mappingKeys = classification
     ? ["text", "label", "group"]
-    : ["user", "assistant", "system", "group", "messages"];
+    : ["user", "context", "assistant", "system", "group", "messages"];
   const data = useRows(call, project, view, "", "", importVersion);
   const rowsImported = (project.rawCount || 0) + (project.rejectedCount || 0);
   const imports = project.imports || [];
@@ -546,7 +550,9 @@ export function Preparation({ project, call, busy, onImport, onApply, onReview, 
             ))}
           </div>
           <p className="tw-muted">
-            来源组关联同一工单或文档的记录。多轮 messages 可直接取代单轮问答列。
+            来源组关联同一工单或文档的记录。
+            {!classification &&
+              "参考上下文附加到用户输入末尾。多轮 messages 有值时优先使用完整对话。"}
           </p>
         </section>
       </div>
@@ -713,8 +719,13 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
   const suggestionValue = suggestion?.answer || suggestion?.label;
   const suggestionIsCurrent =
     row.suggestion?.rubricVersion == null || row.suggestion.rubricVersion === rubricVersion;
+  const invalidContext = row.issues?.includes(INVALID_SFT_CONTEXT_ISSUE);
   const canApprove =
-    !busy && Boolean(target.trim()) && Boolean(row.input) && row.status !== "duplicate";
+    !busy &&
+    !invalidContext &&
+    Boolean(target.trim()) &&
+    Boolean(row.input) &&
+    row.status !== "duplicate";
   const review = (decision) => submit(row, decision, editedValue(template, row, target), note);
   useEffect(() => {
     const onKey = (event) => {
@@ -746,6 +757,7 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
         </div>
       </details>
       {row.issues?.length > 0 && <p className="tw-alert">{row.issues.join("、")}</p>}
+      {invalidContext && <p className="tw-muted">请更正源数据，使用文本上下文重新清洗后再审核。</p>}
       {suggestionValue && (
         <div className="tw-suggestion" data-testid="training-ai-suggestion">
           <h3>{suggestionIsCurrent ? "百炼建议" : "历史百炼建议"}</h3>

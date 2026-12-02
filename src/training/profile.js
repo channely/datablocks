@@ -44,7 +44,7 @@ export function mappedFields(project, mapping) {
   const fields =
     project.template === "classification"
       ? ["text", "label", "group"]
-      : ["user", "assistant", "system", "messages", "group"];
+      : ["user", "context", "assistant", "system", "messages", "group"];
   const mapped = fields
     .filter((field) => typeof mapping[field] === "string" && mapping[field])
     .map((field) => ({ field, column: mapping[field], count: 0 }));

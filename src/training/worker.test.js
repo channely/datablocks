@@ -22,6 +22,18 @@ const lines = (records) => records.map((row) => JSON.stringify(row)).join("\n");
 const user = (content) => ({ role: "user", content });
 const assistant = (content, weight) => ({ role: "assistant", content, weight });
 
+async function readExportPages(engine, projectId, snapshot, split) {
+  const result = [];
+  let after = 0;
+  do {
+    const page = await engine.run("exportPage", { projectId, snapshot, split, after, limit: 1 });
+    result.push(...page.lines.map((line) => JSON.parse(line)));
+    if (page.next !== null) expect(page.next).toBeGreaterThan(after);
+    after = page.next;
+  } while (after !== null);
+  return result;
+}
+
 describe("training data workflow", () => {
   it("keeps original data, conflicts, and rejects distinct and exports only approved rows", async () => {
     const { engine, create } = setup();
@@ -341,6 +353,149 @@ describe("training data workflow", () => {
     const { split } = await engine.run("exportInfo", { projectId, validationPercent: 50 });
     expect(split.groups).toBe(3);
     expect(split.train + split.validation).toBe(4);
+  });
+
+  it("excludes approved matches on earlier or final user turns from both streamed splits", async () => {
+    const { engine, create } = setup();
+    const { id: projectId } = await create();
+    const earlier = "回查 café 历史工单";
+    const final = "核对门店记录";
+    const kept = "保留对话的用户提示";
+    const records = [
+      { messages: [user(kept), assistant(final)] },
+      {
+        messages: [
+          user(earlier),
+          assistant("这是只用作上下文的回复", 0),
+          user("查看下一步处理"),
+          assistant("打开工单详情"),
+        ],
+      },
+      { messages: [user(final), assistant("请查看内部记录")] },
+      {
+        messages: [user(earlier), assistant("待审核的回复"), user("需要复核"), assistant("待审核")],
+      },
+      ...Array.from({ length: 12 }, (_, index) => ({
+        messages: [user(`独立会话问题 ${index}`), assistant("请从记录页面查询")],
+      })),
+    ];
+    await engine.run("importFile", { projectId, file: jsonl(lines(records)) });
+    await engine.run("applyRecipe", { projectId });
+    for (const index of records.keys()) {
+      if (index !== 3)
+        await engine.run("reviewRow", { projectId, rowId: index + 1, decision: "approved" });
+    }
+    await engine.run("recordQa", { projectId, rowId: 2, decision: "pass" });
+
+    const settings = { projectId, seed: 42, validationPercent: 50 };
+    const baseline = await engine.run("exportInfo", settings);
+    expect(baseline).not.toHaveProperty("holdout");
+    expect(baseline.split.train + baseline.split.validation).toBe(records.length - 1);
+    const uploaded =
+      lines([
+        { prompt: earlier },
+        { prompt: " 回查\tcafe\u0301\u00a0历史工单 " },
+        { prompt: final },
+      ]) + "\n";
+    const filtered = await engine.run("exportInfo", {
+      ...settings,
+      holdoutFile: new File([uploaded], "external-holdout.JSONL"),
+    });
+    expect(filtered.holdout).toEqual({
+      policy: "exact-normalized-user-turn-v1",
+      referenceRows: 3,
+      uniquePrompts: 2,
+      sha256: createHash("sha256").update(uploaded).digest("hex"),
+      excludedRows: 2,
+    });
+    expect(filtered.project.counts).toEqual(baseline.project.counts);
+    expect(filtered.quality).toEqual(baseline.quality);
+    const train = await readExportPages(engine, projectId, filtered.snapshot, "train");
+    const validation = await readExportPages(engine, projectId, filtered.snapshot, "validation");
+    expect(train.length).toBeGreaterThan(0);
+    expect(validation.length).toBeGreaterThan(0);
+    expect(train).toHaveLength(filtered.split.train);
+    expect(validation).toHaveLength(filtered.split.validation);
+    const delivered = [...train, ...validation];
+    expect(delivered).toHaveLength(records.length - 3);
+    expect(delivered).toContainEqual({
+      messages: [user(kept), { role: "assistant", content: final }],
+    });
+    for (const { messages } of delivered) {
+      const prompts = messages.filter(({ role }) => role === "user").map(({ content }) => content);
+      expect(prompts).not.toContain(earlier);
+      expect(prompts).not.toContain(final);
+    }
+  });
+
+  it("filters before supervised grouping and permits a zero-row export plan", async () => {
+    const { engine, create } = setup();
+    const { id: projectId } = await create();
+    const first = user("第一条问题");
+    const second = user("第二条问题");
+    const third = user("留出的独立问题");
+    const records = [
+      { messages: [first, assistant("回答一")] },
+      { messages: [first, assistant("回答一", 0), second, assistant("回答二")] },
+      {
+        messages: [
+          first,
+          assistant("回答一"),
+          second,
+          assistant("回答二"),
+          third,
+          assistant("回答三"),
+        ],
+      },
+    ];
+    await engine.run("importFile", { projectId, file: jsonl(lines(records)) });
+    await engine.run("applyRecipe", { projectId });
+    for (const index of records.keys()) {
+      await engine.run("reviewRow", { projectId, rowId: index + 1, decision: "approved" });
+    }
+    expect((await engine.run("exportInfo", { projectId })).split.groups).toBe(1);
+
+    const noBridge = await engine.run("exportInfo", {
+      projectId,
+      holdoutFile: jsonl(lines([{ prompt: third.content }])),
+    });
+    expect(noBridge.holdout.excludedRows).toBe(1);
+    expect(noBridge.split.groups).toBe(2);
+    expect(noBridge.split.train + noBridge.split.validation).toBe(2);
+
+    const all = await engine.run("exportInfo", {
+      projectId,
+      holdoutFile: jsonl(lines([{ prompt: first.content }])),
+    });
+    expect(all.holdout.excludedRows).toBe(3);
+    expect(all.split).toMatchObject({ train: 0, validation: 0, groups: 0 });
+    for (const split of ["train", "validation"]) {
+      expect(await readExportPages(engine, projectId, all.snapshot, split)).toEqual([]);
+    }
+  });
+
+  it("rejects malformed holdouts and guards other templates", async () => {
+    const { engine, create } = setup();
+    const { id: projectId } = await create();
+    await engine.run("importFile", {
+      projectId,
+      file: jsonl(lines([{ user: "示例", assistant: "回复" }])),
+    });
+    await engine.run("applyRecipe", { projectId });
+    await expect(
+      engine.run("exportInfo", {
+        projectId,
+        holdoutFile: jsonl('{"prompt":"示例"}\n{"prompt":false}'),
+      }),
+    ).rejects.toMatchObject({ code: "invalid_holdout_row" });
+    const other = setup("classification");
+    const { id: otherId } = await other.create();
+    await expect(
+      other.engine.run("exportInfo", {
+        projectId: otherId,
+        holdoutFile: jsonl('{"prompt":"示例"}'),
+      }),
+    ).rejects.toMatchObject({ code: "unsupported_holdout_template" });
   });
 
   it("builds export groups from approved edits without re-running a stored recipe", async () => {

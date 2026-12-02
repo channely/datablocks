@@ -149,7 +149,7 @@ function summarizeQualitySample(sample, sources, allowedLabels) {
 }
 
 export function buildManifest(info, files) {
-  const { project, quality, split } = info;
+  const { project, quality, split, holdout } = info;
   const { groups, sources } = summarizeImports(project.imports ?? []);
   const byStatus = {
     importRejected: project.rejectedCount ?? 0,
@@ -183,10 +183,23 @@ export function buildManifest(info, files) {
       train: split.train,
       validation: split.validation,
     },
+    ...(holdout && {
+      holdout: {
+        policy: holdout.policy,
+        referenceRows: holdout.referenceRows,
+        uniquePrompts: holdout.uniquePrompts,
+        sha256: holdout.sha256,
+        excludedRows: holdout.excludedRows,
+      },
+    }),
     sources,
     exclusions: {
-      total: Object.values(byStatus).reduce((sum, count) => sum + count, 0),
+      total: Object.values(byStatus).reduce(
+        (sum, count) => sum + count,
+        holdout?.excludedRows ?? 0,
+      ),
       byStatus,
+      ...(holdout && { evaluationOverlap: holdout.excludedRows }),
       pendingQaRework: quality?.fail ?? 0,
     },
     files,

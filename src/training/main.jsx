@@ -224,6 +224,7 @@ function Workspace() {
   const [notice, setNotice] = useState("");
   const [gateway, setGateway] = useState(null);
   const [importVersion, setImportVersion] = useState(0);
+  const [holdoutFiles, setHoldoutFiles] = useState(() => new Map());
   const activeProjectRef = useRef(null);
   const busyRef = useRef(false);
 
@@ -571,7 +572,21 @@ function Workspace() {
                 </div>
               )}
               {stage === "export" && (
-                <ExportPanel key={project.id} project={project} call={call} refresh={refresh} />
+                <ExportPanel
+                  key={project.id}
+                  project={project}
+                  call={call}
+                  refresh={refresh}
+                  holdoutFile={holdoutFiles.get(project.id) ?? null}
+                  onHoldoutChange={(file) => {
+                    setHoldoutFiles((files) => {
+                      const next = new Map(files);
+                      if (file) next.set(project.id, file);
+                      else next.delete(project.id);
+                      return next;
+                    });
+                  }}
+                />
               )}
             </>
           )}

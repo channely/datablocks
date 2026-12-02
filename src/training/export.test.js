@@ -12,7 +12,14 @@ const project = {
   counts: { approved: 2, pending: 2, rejected: 1, invalid: 1, duplicate: 1, conflict: 1 },
 };
 
-const split = { seed: 17, validationPercent: 10, train: 2, validation: 0, groups: 1 };
+const split = {
+  seed: 17,
+  validationPercent: 10,
+  train: 2,
+  validation: 0,
+  groups: 1,
+  policy: "source-and-supervised-prompt-v1",
+};
 
 describe("buildManifest", () => {
   it("reports exclusions and joins import statistics to source strata without including filenames", () => {
@@ -46,6 +53,12 @@ describe("buildManifest", () => {
       },
     };
     const manifest = buildManifest({ project: { ...project, imports }, quality, split }, []);
+    expect(manifest.split).toEqual({
+      seed: 17,
+      validationPercent: 10,
+      groups: 1,
+      policy: "source-and-supervised-prompt-v1",
+    });
     expect(manifest.sources).toMatchObject([
       { id: "import-1", group: "source-1", bytes: 640, processed: 11, accepted: 8, rejected: 3 },
       { id: "import-2", group: "source-1" },

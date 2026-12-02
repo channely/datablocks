@@ -16,6 +16,8 @@ function setup(template = "sft") {
 const csv = (text) => new File([text], "support.csv", { type: "text/csv" });
 const jsonl = (text) => new File([text], "support.jsonl");
 const lines = (records) => records.map((row) => JSON.stringify(row)).join("\n");
+const user = (content) => ({ role: "user", content });
+const assistant = (content, weight) => ({ role: "assistant", content, weight });
 
 describe("training data workflow", () => {
   it("keeps original data, conflicts, and rejects distinct and exports only approved rows", async () => {
@@ -132,6 +134,146 @@ describe("training data workflow", () => {
     }
     const delivery = await engine.run("exportInfo", { projectId, validationPercent: 50 });
     expect(delivery.split).toMatchObject({ groups: 1, train: 4, validation: 0 });
+  });
+
+  it("keeps shared supervised prompts and linked source groups in the same streamed split", async () => {
+    const { engine, create } = setup();
+    const { id: projectId } = await create();
+    const common = user("如何查看 café 工单？");
+    const records = [
+      { messages: [user(" 如何查看 cafe\u0301 工单？ "), assistant("独立样本答案")] },
+      {
+        source: "同源桥接",
+        messages: [common, assistant("分支甲的答案"), user("分支甲追问"), assistant("回答甲")],
+      },
+      {
+        messages: [common, assistant("分支乙的答案"), user("分支乙追问"), assistant("回答乙")],
+      },
+      { source: "同源桥接", messages: [user("桥接问题"), assistant("桥接答案")] },
+      { messages: [user("独立问题甲"), assistant("答复甲")] },
+      { messages: [user("独立问题乙"), assistant("答复乙")] },
+      {
+        messages: [
+          user("没有独立样本的共同前缀"),
+          assistant("甲"),
+          user("追问甲"),
+          assistant("答复甲"),
+        ],
+      },
+      {
+        messages: [
+          user("没有独立样本的共同前缀"),
+          assistant("乙"),
+          user("追问乙"),
+          assistant("答复乙"),
+        ],
+      },
+    ];
+    await engine.run("importFile", { projectId, file: jsonl(lines(records)) });
+    const prepared = await engine.run("applyRecipe", { projectId });
+    expect(prepared.counts).toMatchObject({ pending: records.length });
+    for (const rowId of records.keys()) {
+      await engine.run("reviewRow", { projectId, rowId: rowId + 1, decision: "approved" });
+    }
+
+    for (const seed of [0, 1, 42]) {
+      const { snapshot, split } = await engine.run("exportInfo", {
+        projectId,
+        seed,
+        validationPercent: 50,
+      });
+      expect(split).toMatchObject({ policy: "source-and-supervised-prompt-v1", groups: 4, seed });
+      const exported = {};
+      for (const partition of ["train", "validation"]) {
+        const output = [];
+        let after = 0;
+        do {
+          const page = await engine.run("exportPage", {
+            projectId,
+            snapshot,
+            split: partition,
+            after,
+            limit: 1,
+          });
+          output.push(...page.lines.map((line) => JSON.parse(line).messages[0].content));
+          after = page.next;
+        } while (after !== null);
+        expect(output).toHaveLength(split[partition]);
+        exported[partition] = output;
+      }
+      expect(exported.train.length + exported.validation.length).toBe(records.length);
+      const linked = Object.values(exported).find((prompts) => prompts.includes("桥接问题"));
+      expect(linked.filter((prompt) => prompt === common.content)).toHaveLength(3);
+      expect(
+        Object.values(exported)
+          .map((prompts) => prompts.filter((prompt) => prompt === "没有独立样本的共同前缀").length)
+          .sort(),
+      ).toEqual([0, 2]);
+    }
+  });
+
+  it("retains weight-zero turns as context without treating them as supervised prompts", async () => {
+    const { engine, create } = setup();
+    const { id: projectId } = await create();
+    const opening = user("开场提问");
+    const followup = user("共同追问");
+    const context = [opening, assistant("仅作为上下文的答复", 0), followup];
+    const records = [
+      { messages: [opening, assistant("独立的开场答复")] },
+      { messages: [...context, assistant("独立的追问答复")] },
+      {
+        messages: [...context, assistant("分支追问答复"), user("继续追问"), assistant("最终答复")],
+      },
+      { messages: [opening, assistant("不同的上下文答复", 0), followup, assistant("其他答复")] },
+    ];
+    await engine.run("importFile", { projectId, file: jsonl(lines(records)) });
+    await engine.run("applyRecipe", { projectId });
+    for (const rowId of records.keys()) {
+      await engine.run("reviewRow", { projectId, rowId: rowId + 1, decision: "approved" });
+    }
+    const { split } = await engine.run("exportInfo", { projectId, validationPercent: 50 });
+    expect(split.groups).toBe(3);
+    expect(split.train + split.validation).toBe(4);
+  });
+
+  it("builds export groups from approved edits without re-running a stored recipe", async () => {
+    const { database, engine, create } = setup();
+    const { id: projectId } = await create();
+    const standalone = [user("查找客服记录"), assistant("打开记录列表")];
+    const original = [user("另一个流程"), assistant("打开页面"), user("追问"), assistant("答复")];
+    await engine.run("importFile", {
+      projectId,
+      file: jsonl(lines([{ messages: standalone }, { messages: original }])),
+    });
+    const prepared = await engine.run("applyRecipe", { projectId });
+    await engine.run("reviewRow", { projectId, rowId: 1, decision: "approved" });
+    await engine.run("reviewRow", { projectId, rowId: 2, decision: "approved" });
+    const earlier = await engine.run("exportInfo", { projectId });
+    expect(earlier.split.groups).toBe(2);
+
+    const revised = [...standalone, ...original.slice(2)];
+    await engine.run("reviewRow", {
+      projectId,
+      rowId: 2,
+      decision: "approved",
+      value: { messages: revised },
+    });
+    await expect(
+      engine.run("exportPage", { projectId, snapshot: earlier.snapshot, split: "train" }),
+    ).rejects.toMatchObject({ code: "stale_export" });
+    const reopened = createTrainingEngine({ database });
+    const current = await reopened.run("exportInfo", { projectId, validationPercent: 99 });
+    expect(current.project.recipeVersion).toBe(prepared.recipeVersion);
+    expect(current.split).toMatchObject({ groups: 1, train: 2, validation: 0 });
+    const page = await reopened.run("exportPage", {
+      projectId,
+      snapshot: current.snapshot,
+      split: "train",
+    });
+    expect(page.lines.map((line) => JSON.parse(line))).toEqual([
+      { messages: JSON.parse(JSON.stringify(standalone)) },
+      { messages: JSON.parse(JSON.stringify(revised)) },
+    ]);
   });
 
   it("resumes a paused import exactly once and restores locally after opening another engine", async () => {

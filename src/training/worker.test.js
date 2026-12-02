@@ -6,6 +6,7 @@ import { INVALID_SFT_CONTEXT_ISSUE, hasUnsupportedSftToolMessages } from "./doma
 import { getRecord, openTrainingDb, writeRecords } from "./db.js";
 import { createSha256 } from "./sha256.js";
 import { createHash, randomBytes } from "node:crypto";
+import { gzipSync } from "node:zlib";
 
 function setup(template = "sft") {
   const database = `training-test-${crypto.randomUUID()}`;
@@ -594,6 +595,167 @@ describe("training data workflow", () => {
       expect((await reopened.run("importFile", { projectId, file })).alreadyImported).toBe(true);
     },
   );
+
+  it("resumes gzip JSONL by original archive fingerprint and decoded line exactly once", async () => {
+    const { database, engine, create } = setup("classification");
+    const { id: projectId } = await create();
+    const physicalLines = ["\uFEFF"];
+    const expected = [];
+    for (let index = 0; index < 620; index += 1) {
+      if (index % 7 === 0) physicalLines.push("");
+      const valid = index % 9 !== 0;
+      physicalLines.push(
+        valid ? JSON.stringify({ text: `样本 ${index}`, label: "支持" }) : "{坏行",
+      );
+      expected.push({ valid, line: physicalLines.length, ordinal: index + 1 });
+    }
+    const source = physicalLines.join("\r\n") + "\r\n";
+    const archive = gzipSync(source);
+    const file = new File([archive], "archive.JSONL.GZ", { type: "application/gzip" });
+    const controller = new AbortController();
+    const checkpoints = [];
+    await expect(
+      engine.run(
+        "importFile",
+        { projectId, file },
+        {
+          signal: controller.signal,
+          progress(step) {
+            checkpoints.push(step);
+            if (step.phase === "import") controller.abort();
+          },
+        },
+      ),
+    ).rejects.toThrow();
+    const paused = (await engine.run("getProject", { projectId })).imports[0];
+    expect(paused).toMatchObject({
+      format: "jsonl-gzip",
+      status: "paused",
+      size: archive.byteLength,
+      lastLine: expected[paused.processed - 1].line,
+    });
+    expect(paused.processed).toBeGreaterThan(0);
+    expect(paused.processed).toBeLessThan(expected.length);
+    expect(paused.lastRecordNumber).toBeUndefined();
+    expect(checkpoints.find((step) => step.phase === "checking")).toMatchObject({
+      format: "jsonl-gzip",
+      processed: file.size,
+      total: file.size,
+    });
+    const db = await openTrainingDb(database);
+    const saved = await getRecord(db, "projects", projectId);
+    expect(saved.imports[0].digest).toBe(createHash("sha256").update(archive).digest("hex"));
+    db.close();
+
+    const reopened = createTrainingEngine({ database });
+    const sameBytes = new File([archive], "restored.ndjson.gz", { type: "application/gzip" });
+    const events = [];
+    const imported = await reopened.run(
+      "importFile",
+      { projectId, file: sameBytes },
+      {
+        progress(step) {
+          if (step.phase === "import") events.push(step);
+        },
+      },
+    );
+    expect(imported.project.imports).toHaveLength(1);
+    const accepted = expected.filter(({ valid }) => valid).length;
+    expect(imported.import).toMatchObject({
+      id: paused.id,
+      format: "jsonl-gzip",
+      status: "complete",
+      lastLine: expected.at(-1).line,
+      processed: expected.length,
+      accepted,
+      rejected: expected.length - accepted,
+    });
+    let previousBytes = 0;
+    let previousRows = paused.processed;
+    for (const event of events) {
+      expect(event).toMatchObject({ format: "jsonl-gzip", total: file.size });
+      expect(event.processed).toBeGreaterThanOrEqual(previousBytes);
+      expect(event.processed).toBeLessThanOrEqual(file.size);
+      expect(event.rows).toBeGreaterThan(previousRows);
+      previousBytes = event.processed;
+      previousRows = event.rows;
+    }
+    expect(previousRows).toBe(expected.length);
+    for (const view of ["raw", "rejected"]) {
+      const locations = [];
+      let after = null;
+      do {
+        const page = await reopened.run("listRows", { projectId, view, after });
+        locations.push(...page.rows.map(({ line, ordinal }) => ({ line, ordinal })));
+        after = page.next;
+      } while (after !== null);
+      expect(locations).toEqual(
+        expected
+          .filter(({ valid }) => valid === (view === "raw"))
+          .map(({ line, ordinal }) => ({ line, ordinal })),
+      );
+    }
+    expect((await reopened.run("importFile", { projectId, file: sameBytes })).alreadyImported).toBe(
+      true,
+    );
+  });
+
+  it("records a truncated gzip archive as failed without re-committing on retry", async () => {
+    const { engine, create } = setup("classification");
+    const { id: projectId } = await create();
+    const records = Array.from({ length: 640 }, (_, index) => ({
+      text: `记录 ${index} ${randomBytes(480).toString("hex")}`,
+      label: "支持",
+    }));
+    const archive = gzipSync(lines(records) + "\n");
+    const file = new File([archive.subarray(0, -8)], "truncated.jsonl.gz");
+    let checkpoint;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(engine.run("importFile", { projectId, file })).rejects.toMatchObject({
+        code: "invalid_gzip",
+      });
+      const project = await engine.run("getProject", { projectId });
+      expect(project.imports).toHaveLength(1);
+      const saved = project.imports[0];
+      expect(saved).toMatchObject({
+        format: "jsonl-gzip",
+        status: "failed",
+        errorCode: "invalid_gzip",
+        size: file.size,
+      });
+      expect(saved.error).toBeTruthy();
+      expect(saved.finishedAt).toBeUndefined();
+      expect(saved.processed).toBeGreaterThan(0);
+      expect(saved.processed).toBeLessThan(records.length);
+      expect(project.rawCount).toBe(saved.accepted);
+      expect(project.rejectedCount).toBe(saved.rejected);
+      if (checkpoint) expect(saved).toMatchObject(checkpoint);
+      checkpoint = { id: saved.id, lastLine: saved.lastLine, processed: saved.processed };
+    }
+  });
+
+  it("does not adopt a format-less legacy checkpoint for newly supported gzip input", async () => {
+    const { database, engine, create } = setup("classification");
+    const { id: projectId } = await create();
+    const archive = gzipSync('{"text":"压缩记录","label":"支持"}\n');
+    await engine.run("importFile", { projectId, file: new File([archive], "earlier.jsonl") });
+    const db = await openTrainingDb(database);
+    const saved = await getRecord(db, "projects", projectId);
+    const [{ format: _format, ...legacyImport }] = saved.imports;
+    await writeRecords(db, "projects", [{ ...saved, imports: [legacyImport] }]);
+    db.close();
+    const imported = await engine.run("importFile", {
+      projectId,
+      file: new File([archive], "compressed.jsonl.gz"),
+    });
+    expect(imported.project.imports).toHaveLength(2);
+    expect(imported.import).toMatchObject({
+      status: "complete",
+      format: "jsonl-gzip",
+      accepted: 1,
+    });
+    expect(imported.import.id).not.toBe(legacyImport.id);
+  });
 
   it("uses array item numbers to order accepted and rejected siblings on the same line", async () => {
     const { engine, create } = setup("classification");

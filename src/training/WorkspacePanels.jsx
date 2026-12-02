@@ -288,7 +288,7 @@ export function FileInput({ onImport, disabled, children = "选择数据文件" 
       <input
         data-testid="training-file"
         type="file"
-        accept=".csv,.jsonl,.ndjson,.json,text/csv,application/x-ndjson,application/json"
+        accept=".csv,.jsonl,.ndjson,.json,.jsonl.gz,.ndjson.gz,.json.gz,text/csv,application/x-ndjson,application/json"
         disabled={disabled}
         onChange={(event) => {
           const file = event.target.files?.[0];
@@ -525,7 +525,9 @@ export function Preparation({ project, call, busy, onImport, onApply, onReview, 
           >
             <FileSpreadsheet size={26} strokeWidth={1.55} />
             <strong>拖放数据文件</strong>
-            <span>CSV、JSONL 或 JSON 数组，UTF-8 编码</span>
+            <span>
+              UTF-8 CSV、JSONL、JSON 数组，或 gzip 压缩的 JSONL（.jsonl.gz / .ndjson.gz / .json.gz）
+            </span>
             <FileInput
               disabled={busy}
               onImport={(file) => {
@@ -548,6 +550,9 @@ export function Preparation({ project, call, busy, onImport, onApply, onReview, 
                         {item.error}
                         {item.errorCode === "invalid_json_array" && item.processed > 0
                           ? `已读取 ${fmt(item.processed)} 项，本批次尚不完整。`
+                          : ""}
+                        {item.format === "jsonl-gzip" && item.processed > 0
+                          ? `已保存 ${fmt(item.processed)} 条，本批次尚不完整。`
                           : ""}
                       </p>
                     )}

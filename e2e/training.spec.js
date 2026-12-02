@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { gzipSync } from "node:zlib";
 import { expect, test } from "./fixtures.js";
 
 const training = (page, key) => page.getByTestId(`training-${key}`);
@@ -31,7 +32,8 @@ async function importText(page, name, content) {
   await expect(input).toBeEnabled();
   const extension = name.split(".").at(-1);
   const mimeType =
-    { csv: "text/csv", json: "application/json" }[extension] ?? "application/x-ndjson";
+    { csv: "text/csv", json: "application/json", gz: "application/gzip" }[extension] ??
+    "application/x-ndjson";
   await input.setInputFiles({
     name,
     mimeType,
@@ -499,6 +501,70 @@ test.describe("training workbench", () => {
     expect(asJsonl(await download(page, "train"))).toEqual([
       { text: "怎么更新虚构账号？", label: "账号" },
     ]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test("imports Dolma-style gzip JSONL and reports a truncated archive separately", async ({
+    page,
+    consoleErrors,
+  }) => {
+    await page.route(`${api}/**`, (route) => route.abort());
+    const records = [
+      { user: "如何查找演示文档？café 🧪", assistant: "打开虚构资料库。" },
+      { user: "接着要看哪项示例？", assistant: "示例说明含中文、重音和表情 🌏。" },
+    ];
+    const compressed = gzipSync(
+      `${JSON.stringify(records[0])}\n{"user":\n${JSON.stringify(records[1])}\n`,
+    );
+
+    await openWorkbench(page);
+    await createProject(page, "合成压缩 JSONL 检查");
+    await expect(training(page, "file")).toHaveAttribute("accept", /\.json\.gz(?:,|$)/u);
+    await importText(page, "synthetic-dolma-format.json.gz", compressed);
+    await expect(training(page, "import-summary")).toContainText("有效 2 条 · 拒收 1 条");
+    await training(page, "view-rejected").click();
+    await expect(training(page, "row")).toHaveCount(1);
+    await expect(training(page, "row")).toContainText("第 2 行");
+    await expect(training(page, "row")).toContainText("不是有效的 JSON");
+
+    await training(page, "apply").click();
+    await training(page, "review").click();
+    for (const { user } of records) {
+      const candidate = row(page, user);
+      await candidate.click();
+      await training(page, "approve").click();
+      await expect(candidate).toHaveCount(0);
+    }
+    await training(page, "export").click();
+    await training(page, "validation-percent").fill("0");
+    expect(asJsonl(await download(page, "train"))).toEqual(
+      records.map(({ user, assistant }) => ({
+        messages: [
+          { role: "user", content: user },
+          { role: "assistant", content: assistant },
+        ],
+      })),
+    );
+    const manifest = asJson(await download(page, "manifest"));
+    expect(manifest.sources).toMatchObject([
+      { format: "jsonl-gzip", processed: 3, accepted: 2, rejected: 1 },
+    ]);
+    expect(manifest.counts).toMatchObject({
+      imported: 2,
+      importRejected: 1,
+      approved: 2,
+      train: 2,
+    });
+
+    await training(page, "prep").click();
+    await importText(page, "synthetic-truncated.jsonl.gz", compressed.subarray(0, -8));
+    await expect(
+      page.getByRole("alert").filter({ hasText: /gzip|压缩|解压|损坏|截断/iu }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("listitem").filter({ hasText: "synthetic-truncated.jsonl.gz" }),
+    ).toContainText("导入失败");
+    await expect(training(page, "import-summary")).toContainText("有效 2 条 · 拒收 1 条");
     expect(consoleErrors).toEqual([]);
   });
 

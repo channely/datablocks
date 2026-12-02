@@ -4,6 +4,7 @@ const MAX_RECORD_BYTES = 1024 * 1024;
 const MAX_BATCH_BYTES = 2 * MAX_RECORD_BYTES;
 const MAX_BATCH_ROWS = 256;
 const MAX_COLUMNS = 200;
+const MAX_GZIP_FEED_BYTES = 4 * 1024;
 
 const CR = 13;
 const LF = 10;
@@ -19,8 +20,17 @@ function importError(code, message) {
   return Object.assign(new Error(message), { code });
 }
 
+function unsupportedFile() {
+  return importError(
+    "unsupported_file",
+    "请选择 UTF-8 CSV、JSONL、JSON 数组文件或含 JSONL 的 .gz 文件。",
+  );
+}
+
 export function getTrainingFormat(file) {
   const name = file.name?.toLowerCase() ?? "";
+  if (/\.(?:jsonl|ndjson|json)\.gz$/u.test(name)) return "jsonl-gzip";
+  if (/\.(?:gz|gzip|zip)$/u.test(name)) throw unsupportedFile();
   if (name.endsWith(".csv")) return "csv";
   if (/\.(?:jsonl|ndjson)$/.test(name)) return "jsonl";
   if (name.endsWith(".json")) return "json";
@@ -29,7 +39,7 @@ export function getTrainingFormat(file) {
     return "jsonl";
   }
   if (file.type === "application/json" && !name.includes(".")) return "json";
-  throw importError("unsupported_file", "请选择 UTF-8 CSV、JSONL 或 JSON 数组文件。");
+  throw unsupportedFile();
 }
 
 function appendRecordPart(record, chunk, from, to) {
@@ -73,16 +83,80 @@ function endsCsvRecord(byte, newline, state) {
   return newline;
 }
 
+const hasUtf8Bom = (bytes) => bytes[0] === 239 && bytes[1] === 187 && bytes[2] === 191;
+
 async function utf8Reader(file, signal) {
   signal?.throwIfAborted();
   const prefix = new Uint8Array(await file.slice(0, 3).arrayBuffer());
-  const bom = prefix[0] === 239 && prefix[1] === 187 && prefix[2] === 191;
-  const offset = bom ? 3 : 0;
+  const offset = hasUtf8Bom(prefix) ? 3 : 0;
   return { reader: file.slice(offset).stream().getReader(), offset };
 }
 
+function stripStreamBom() {
+  const prefix = new Uint8Array(3);
+  let observed = 0;
+  return new TransformStream({
+    transform(chunk, output) {
+      if (observed === prefix.length) {
+        output.enqueue(chunk);
+        return;
+      }
+      const count = Math.min(prefix.length - observed, chunk.length);
+      prefix.set(chunk.subarray(0, count), observed);
+      observed += count;
+      if (observed < prefix.length) return;
+      if (!hasUtf8Bom(prefix)) output.enqueue(prefix);
+      if (count < chunk.length) output.enqueue(chunk.subarray(count));
+    },
+    flush(output) {
+      if (observed && observed < prefix.length) output.enqueue(prefix.subarray(0, observed));
+    },
+  });
+}
+
+function gzipReader(file, signal) {
+  signal?.throwIfAborted();
+  let decompress;
+  try {
+    decompress = new DecompressionStream("gzip");
+  } catch {
+    throw importError("gzip_unavailable", "当前浏览器不支持 gzip 解压。请先解压文件并导入 JSONL。");
+  }
+  let compressedBytes = 0;
+  const boundedInput = new TransformStream({
+    transform(chunk, output) {
+      compressedBytes += chunk.byteLength;
+      // Limit the output a native transform can queue for each highly compressible input slice.
+      for (let start = 0; start < chunk.byteLength; start += MAX_GZIP_FEED_BYTES) {
+        output.enqueue(chunk.subarray(start, start + MAX_GZIP_FEED_BYTES));
+      }
+    },
+  });
+  const reader = file
+    .stream()
+    .pipeThrough(boundedInput, { signal })
+    .pipeThrough(decompress, { signal })
+    .pipeThrough(stripStreamBom(), { signal })
+    .getReader();
+  return { reader, offset: 0, compressedBytesRead: () => compressedBytes };
+}
+
+async function readFrameChunk(reader, compressed, signal) {
+  try {
+    return await reader.read();
+  } catch (error) {
+    if (!compressed) throw error;
+    signal?.throwIfAborted();
+    throw importError("invalid_gzip", "gzip 文件无法解压或完整性校验失败。请检查文件并重新导入。");
+  }
+}
+
 async function* frameRecords(file, format, signal) {
-  const { reader, offset } = await utf8Reader(file, signal);
+  const compressed = format === "jsonl-gzip";
+  const { reader, offset, compressedBytesRead } = compressed
+    ? gzipReader(file, signal)
+    : await utf8Reader(file, signal);
+  let checkJsonRoot = compressed && file.name.toLowerCase().endsWith(".json.gz");
   let position = offset;
   let line = 1;
   let record = { parts: [], size: 0, line };
@@ -93,12 +167,21 @@ async function* frameRecords(file, format, signal) {
   try {
     for (;;) {
       signal?.throwIfAborted();
-      const { value: chunk, done } = await reader.read();
+      const { value: chunk, done } = await readFrameChunk(reader, compressed, signal);
       if (done) break;
 
       let start = 0;
       for (let index = 0; index < chunk.length; index += 1) {
         const byte = chunk[index];
+        if (checkJsonRoot && !jsonSpace(byte)) {
+          checkJsonRoot = false;
+          if (byte === OPEN_ARRAY) {
+            throw importError(
+              "unsupported_gzip_json_array",
+              "此压缩文件包含 JSON 数组。请先解压后按 JSON 数组导入，或转为每行一个对象的 JSONL。",
+            );
+          }
+        }
         if (skipLF) {
           skipLF = false;
           if (byte === LF) {
@@ -115,7 +198,7 @@ async function* frameRecords(file, format, signal) {
 
         if (endsRecord) {
           appendRecordPart(record, chunk, start, index);
-          yield { ...record, bytesRead: position + index + 1 };
+          yield { ...record, bytesRead: compressedBytesRead?.() ?? position + index + 1 };
           record = { parts: [], size: 0, line };
           start = index + 1;
           skipLF = byte === CR;
@@ -126,7 +209,7 @@ async function* frameRecords(file, format, signal) {
     }
 
     if (record.size) {
-      yield { ...record, bytesRead: position };
+      yield { ...record, bytesRead: compressedBytesRead?.() ?? position };
     }
   } finally {
     await reader.cancel().catch(() => {});
@@ -333,9 +416,10 @@ function decodeRecord(decoder, record) {
   }
 }
 
-/** Streams UTF-8 CSV, JSONL, and JSON arrays into independently committable batches. */
+/** Streams UTF-8 CSV, JSONL (plain or gzip), and JSON arrays into committable batches. */
 export async function* readTrainingFile(file, { signal } = {}) {
-  const format = getTrainingFormat(file);
+  const sourceFormat = getTrainingFormat(file);
+  const format = sourceFormat === "jsonl-gzip" ? "jsonl" : sourceFormat;
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   let csvColumns;
   const jsonColumns = new Set();
@@ -346,7 +430,7 @@ export async function* readTrainingFile(file, { signal } = {}) {
   let batchBytes = 0;
   let bytesRead = 0;
   const frames =
-    format === "json" ? frameArrayRecords(file, signal) : frameRecords(file, format, signal);
+    format === "json" ? frameArrayRecords(file, signal) : frameRecords(file, sourceFormat, signal);
 
   try {
     for await (const record of frames) {

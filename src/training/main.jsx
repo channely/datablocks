@@ -92,6 +92,21 @@ const stages = [
   },
 ];
 
+function progressText(job) {
+  const { phase, rows, processed, total, format, message } = job;
+  if (
+    phase === "import" &&
+    format === "jsonl-gzip" &&
+    Number.isFinite(processed) &&
+    Number.isFinite(total)
+  ) {
+    const bytes = ` · 已读压缩文件 ${processed.toLocaleString("zh-CN")} / ${total.toLocaleString("zh-CN")} 字节`;
+    return rows === undefined ? bytes : `${bytes} · 已提交 ${rows.toLocaleString("zh-CN")} 条`;
+  }
+  if (rows !== undefined) return ` · ${rows.toLocaleString("zh-CN")} 条`;
+  return message ? ` · ${message}` : "中…";
+}
+
 function StageNav({ active, project, navigate }) {
   const visibleStages =
     project?.template === "preference" ? stages.filter(({ id }) => id !== "ai") : stages;
@@ -197,7 +212,7 @@ function Welcome({ create, demo, onImport, busy }) {
         <div>
           <Database size={20} />
           <strong>按批处理</strong>
-          <span>导入 CSV、JSONL 或 JSON 数组，逐批预览和清洗。</span>
+          <span>导入 CSV、JSONL、JSON 数组或 gzip 压缩的 JSONL，逐批预览和清洗。</span>
         </div>
         <div>
           <ScanText size={20} />
@@ -357,7 +372,9 @@ function Workspace() {
   function importNewProject(file) {
     return execute("导入文件", async () => {
       const item = await call("createProject", {
-        name: file.name.replace(/\.[^.]+$/, "").slice(0, 80) || "训练数据",
+        name:
+          file.name.replace(/\.(?:(?:jsonl|ndjson|json)\.gz|[^.]+)$/iu, "").slice(0, 80) ||
+          "训练数据",
         template: "sft",
       });
       choose(item);
@@ -497,11 +514,7 @@ function Workspace() {
             <div className="tw-alert" role="status">
               <span>
                 {job.label}
-                {job.rows !== undefined
-                  ? " · " + job.rows.toLocaleString("zh-CN") + " 条"
-                  : job.message
-                    ? " · " + job.message
-                    : "中…"}
+                {progressText(job)}
               </span>
               {job.id && (
                 <button

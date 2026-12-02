@@ -29,9 +29,12 @@ async function openWorkbench(page, status = { available: false }) {
 async function importText(page, name, content) {
   const input = training(page, "file");
   await expect(input).toBeEnabled();
+  const extension = name.split(".").at(-1);
+  const mimeType =
+    { csv: "text/csv", json: "application/json" }[extension] ?? "application/x-ndjson";
   await input.setInputFiles({
     name,
-    mimeType: name.endsWith(".csv") ? "text/csv" : "application/x-ndjson",
+    mimeType,
     buffer: Buffer.from(content),
   });
   await expect(training(page, "import-summary")).toBeVisible();
@@ -402,6 +405,67 @@ test.describe("training workbench", () => {
     await training(page, "validation-percent").fill("0");
     expect(asJsonl(await download(page, "train"))).toEqual([
       { text: "怎么更新虚构账号？", label: "账号" },
+    ]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test("imports JSON array conversations around a non-object item on the same line", async ({
+    page,
+    consoleErrors,
+  }) => {
+    const first = {
+      messages: [
+        { role: "user", content: '分析示例请求\n保留 "引号"、[数组] 和 {对象}。' },
+        { role: "assistant", content: '已核对示例值 "A, B"。' },
+      ],
+      metadata: { tags: ["虚构", { label: "复核" }] },
+    };
+    const second = { instruction: "描述虚构工单的下一步。", output: "请打开演示记录。" };
+    const array = `[\n  ${JSON.stringify(first)}, false, ${JSON.stringify(second)}\n]\n`;
+
+    await openWorkbench(page);
+    await createProject(page, "虚构 JSON 数组样本");
+    await importText(page, "wizardlm-format.json", array);
+    await expect(training(page, "import-summary")).toContainText("有效 2 条 · 拒收 1 条");
+    await training(page, "view-rejected").click();
+    await expect(training(page, "row")).toHaveCount(1);
+    await expect(training(page, "row")).toContainText("第 2 项");
+    await expect(training(page, "row")).toContainText("每条记录必须是一个对象");
+    await expect(training(page, "row")).toContainText("false");
+
+    await training(page, "apply").click();
+    await training(page, "review").click();
+    await expect(training(page, "row")).toHaveCount(2);
+    for (const [prompt, index] of [
+      ["分析示例请求", 1],
+      [second.instruction, 3],
+    ]) {
+      const candidate = row(page, prompt);
+      await candidate.getByRole("button", { name: `打开第 ${index} 项` }).click();
+      await training(page, "approve").click();
+      await expect(candidate).toHaveCount(0);
+    }
+
+    await training(page, "export").click();
+    await training(page, "validation-percent").fill("0");
+    expect(asJsonl(await download(page, "train"))).toEqual([
+      { messages: first.messages },
+      {
+        messages: [
+          { role: "user", content: second.instruction },
+          { role: "assistant", content: second.output },
+        ],
+      },
+    ]);
+    const manifest = asJson(await download(page, "manifest"));
+    expect(manifest.counts).toMatchObject({
+      imported: 2,
+      importRejected: 1,
+      approved: 2,
+      train: 2,
+    });
+    expect(manifest.sources).toMatchObject([
+      { format: "json", processed: 3, accepted: 2, rejected: 1 },
     ]);
     expect(consoleErrors).toEqual([]);
   });

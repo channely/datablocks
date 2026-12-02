@@ -1,16 +1,41 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
-import { readTrainingFile } from "./ingest.js";
+import { getTrainingFormat, readTrainingFile } from "./ingest.js";
 
-async function readFile(name, ...parts) {
+async function collect(file) {
   const batches = [];
-  for await (const batch of readTrainingFile(new File(parts, name))) {
+  for await (const batch of readTrainingFile(file)) {
     batches.push(batch);
   }
   return {
     rows: batches.flatMap((batch) => batch.rows),
     rejects: batches.flatMap((batch) => batch.rejects),
     batches,
+  };
+}
+
+const readFile = (name, ...parts) => collect(new File(parts, name));
+
+function chunkedJson(text, chunkSize) {
+  const all = new TextEncoder().encode(text);
+  return {
+    name: "chunks.json",
+    size: all.length,
+    slice(start = 0, end = all.length) {
+      const bytes = all.slice(start, end);
+      return {
+        arrayBuffer: async () => bytes.buffer,
+        stream() {
+          let position = 0;
+          return new ReadableStream({
+            pull(controller) {
+              if (position >= bytes.length) controller.close();
+              else controller.enqueue(bytes.subarray(position, (position += chunkSize)));
+            },
+          });
+        },
+      };
+    },
   };
 }
 
@@ -92,5 +117,106 @@ describe("training file ingestion", () => {
       signal: controller.signal,
     });
     await expect(rows.next()).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("frames inline JSON array items across byte, newline, bracket, and quote boundaries", async () => {
+    const original = {
+      id: "001",
+      messages: [{ role: "user", content: '示例 "引号", []{} \\' }],
+      nested: [{ array: [1, { text: "最终" }] }],
+    };
+    const result = await collect(
+      chunkedJson(
+        `\uFEFF[\r\n ${JSON.stringify(original)}, false, {"invalid":bad}, {"id":"004"},\r\n [2], {"id":"006"}\r\n ]`,
+        1,
+      ),
+    );
+    expect(result.rows).toEqual([
+      { line: 2, recordNumber: 1, original },
+      { line: 2, recordNumber: 4, original: { id: "004" } },
+      { line: 3, recordNumber: 6, original: { id: "006" } },
+    ]);
+    expect(result.rejects).toMatchObject([
+      { line: 2, recordNumber: 2, reason: expect.stringContaining("对象"), sample: "false" },
+      { line: 2, recordNumber: 3, reason: expect.stringContaining("有效的 JSON") },
+      { line: 3, recordNumber: 5, sample: "[2]" },
+    ]);
+    expect(result.batches.at(-1)).toMatchObject({
+      columns: ["id", "messages", "nested"],
+      processed: 6,
+    });
+  });
+
+  it("bounds JSON array batches by record count and source bytes while recovering oversized items", async () => {
+    const small = await readFile(
+      "small.json",
+      `[${'{"text":"例子"},'.repeat(599)}{"text":"最后一个"}]`,
+    );
+    expect(small.batches.map(({ rows }) => rows.length)).toEqual([256, 256, 88]);
+    expect(small.batches.map(({ processed }) => processed)).toEqual([256, 512, 600]);
+    expect(small.rows.at(-1)).toMatchObject({ line: 1, recordNumber: 600 });
+    const text = "x".repeat(700 * 1024);
+    const one = JSON.stringify({ text });
+    const large = await readFile(
+      "large.json",
+      `[${one},${one},${one},{"text":"${"中".repeat(400_000)}"},{"text":"有效"}]`,
+    );
+    expect(large.batches.map(({ rows, rejects }) => rows.length + rejects.length)).toEqual([2, 3]);
+    expect(large.rejects).toMatchObject([
+      { line: 1, recordNumber: 4, reason: expect.stringContaining("1 MiB"), sample: "" },
+    ]);
+    expect(large.rows.at(-1)).toMatchObject({
+      line: 1,
+      recordNumber: 5,
+      original: { text: "有效" },
+    });
+  });
+
+  it.each([
+    ['{"instructions":[{"id":1}]}', 0, "顶层须为"],
+    ["[] [1]", 0, "结束括号后"],
+    ["[{},]", 1, "缺少数组元素"],
+    ["[{} {}]", 0, "元素后需要逗号"],
+    ['[{},{"bad":[1}}]', 1, "括号不匹配"],
+    ["[{}, {", 1, "数组未完整关闭"],
+    ["[1 2]", 0, "元素后需要逗号"],
+  ])(
+    "reports broken JSON array syntax and retains completed siblings in %s",
+    async (text, count, reason) => {
+      const reader = readTrainingFile(new File([text], "broken.json"));
+      if (count) {
+        const batch = await reader.next();
+        expect(batch.value.rows).toHaveLength(count);
+        expect(batch.value.rows[0]).toMatchObject({ line: 1, recordNumber: 1, original: {} });
+      }
+      await expect(reader.next()).rejects.toMatchObject({
+        code: "invalid_json_array",
+        message: expect.stringContaining(reason),
+      });
+    },
+  );
+
+  it("recognizes named arrays, extensionless JSON MIME, and empty closed arrays", async () => {
+    const known = new File(["[]"], "data.JSON", { type: "text/plain" });
+    const mime = new File(["[ ]"], "data", { type: "application/json" });
+    const knownLines = new File(["{}"], "data.jsonl", { type: "application/json" });
+    expect(getTrainingFormat(known)).toBe("json");
+    expect(getTrainingFormat(mime)).toBe("json");
+    expect(getTrainingFormat(knownLines)).toBe("jsonl");
+    expect(() =>
+      getTrainingFormat(new File(["[]"], "data.txt", { type: "application/json" })),
+    ).toThrow("JSON 数组文件");
+    expect((await collect(mime)).batches).toEqual([
+      { rows: [], rejects: [], columns: [], processed: 0, bytesRead: mime.size },
+    ]);
+  });
+
+  it("honors cancellation after yielding a JSON array batch from a single chunk", async () => {
+    const file = new File([`[${'{"text":"例子"},'.repeat(599)}{}]`], "rows.json");
+    const controller = new AbortController();
+    const reader = readTrainingFile(file, { signal: controller.signal });
+    expect((await reader.next()).value.rows).toHaveLength(256);
+    controller.abort();
+    await expect(reader.next()).rejects.toMatchObject({ name: "AbortError" });
   });
 });

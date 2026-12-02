@@ -3,7 +3,7 @@ import "fake-indexeddb/auto";
 import { describe, expect, it } from "vitest";
 import { createTrainingEngine } from "./worker.js";
 import { INVALID_SFT_CONTEXT_ISSUE } from "./domain.js";
-import { openTrainingDb, writeRecords } from "./db.js";
+import { getRecord, openTrainingDb, writeRecords } from "./db.js";
 import { createSha256 } from "./sha256.js";
 import { createHash, randomBytes } from "node:crypto";
 
@@ -16,6 +16,8 @@ function setup(template = "sft") {
 
 const csv = (text) => new File([text], "support.csv", { type: "text/csv" });
 const jsonl = (text) => new File([text], "support.jsonl");
+const json = (records) =>
+  new File([JSON.stringify(records)], "support.json", { type: "application/json" });
 const lines = (records) => records.map((row) => JSON.stringify(row)).join("\n");
 const user = (content) => ({ role: "user", content });
 const assistant = (content, weight) => ({ role: "assistant", content, weight });
@@ -277,13 +279,121 @@ describe("training data workflow", () => {
     ]);
   });
 
-  it("resumes a paused import exactly once and restores locally after opening another engine", async () => {
+  it.each(["csv", "jsonl"])(
+    "resumes a persisted legacy %s import using its line checkpoint",
+    async (format) => {
+      const { database, engine, create } = setup("classification");
+      const { id: projectId } = await create();
+      const csvInput = format === "csv";
+      const records = Array.from({ length: 650 }, (_, index) => ({
+        source: `000${index}`,
+        text: `输入内容 ${index}`,
+        label: "标签",
+      }));
+      const file = csvInput
+        ? csv(
+            "source,text,label\n" +
+              records.map(({ source, text, label }) => `${source},${text},${label}`).join("\n"),
+          )
+        : jsonl(lines(records));
+      const controller = new AbortController();
+      await expect(
+        engine.run(
+          "importFile",
+          { projectId, file },
+          {
+            signal: controller.signal,
+            progress: ({ phase }) => {
+              if (phase === "import") controller.abort();
+            },
+          },
+        ),
+      ).rejects.toThrow();
+      const paused = await engine.run("getProject", { projectId });
+      expect(paused.rawCount).toBeGreaterThan(0);
+      expect(paused.rawCount).toBeLessThan(650);
+      expect(paused.imports[0].status).toBe("paused");
+      expect(paused.imports[0].lastLine).toBe(paused.rawCount + (csvInput ? 1 : 0));
+
+      const db = await openTrainingDb(database);
+      const stored = await getRecord(db, "projects", projectId);
+      const [{ format: _format, ...legacyImport }] = stored.imports;
+      await writeRecords(db, "projects", [{ ...stored, imports: [legacyImport] }]);
+      db.close();
+
+      const reopened = createTrainingEngine({ database });
+      const applied = await reopened.run("importFile", { projectId, file });
+      expect(applied.project.rawCount).toBe(650);
+      expect(applied.project.imports).toHaveLength(1);
+      expect(applied.import).toMatchObject({
+        id: legacyImport.id,
+        format,
+        lastLine: 650 + (csvInput ? 1 : 0),
+      });
+      const raw = await reopened.run("listRows", { projectId, view: "raw" });
+      expect(raw.rows[0].original.source).toBe("0000");
+      expect((await reopened.run("importFile", { projectId, file })).alreadyImported).toBe(true);
+    },
+  );
+
+  it("uses array item numbers to order accepted and rejected siblings on the same line", async () => {
+    const { engine, create } = setup("classification");
+    const { id: projectId } = await create();
+    const file = json([
+      { text: "第一条", label: "支持" },
+      null,
+      { text: "第三条", label: "退货" },
+      ["不是对象"],
+      { text: "第五条", label: "其他" },
+    ]);
+    const imported = await engine.run("importFile", { projectId, file });
+    expect(imported.import).toMatchObject({
+      format: "json",
+      status: "complete",
+      lastLine: 1,
+      lastRecordNumber: 5,
+      processed: 5,
+      accepted: 3,
+      rejected: 2,
+    });
+    const location = ({ line, recordNumber, ordinal }) => [line, recordNumber, ordinal];
+    const raw = await engine.run("listRows", { projectId, view: "raw" });
+    const rejected = await engine.run("listRows", { projectId, view: "rejected" });
+    expect(raw.rows.map(location)).toEqual([
+      [1, 1, 1],
+      [1, 3, 3],
+      [1, 5, 5],
+    ]);
+    expect(rejected.rows.map(location)).toEqual([
+      [1, 2, 2],
+      [1, 4, 4],
+    ]);
+
+    expect((await engine.run("previewRecipe", { projectId })).rows.map(location)).toEqual(
+      raw.rows.map(location),
+    );
+    await engine.run("applyRecipe", { projectId });
+    const processed = await engine.run("listRows", { projectId });
+    expect(processed.rows.map(location)).toEqual(raw.rows.map(location));
+    await engine.run("reviewRow", { projectId, rowId: 3, decision: "approved" });
+    const delivery = await engine.run("exportInfo", { projectId, validationPercent: 0 });
+    const train = await engine.run("exportPage", {
+      projectId,
+      snapshot: delivery.snapshot,
+      split: "train",
+    });
+    expect(train.lines.map((line) => JSON.parse(line))).toEqual([
+      { text: "第三条", label: "退货" },
+    ]);
+  });
+
+  it("replays only uncommitted inline array items when resuming after interruption", async () => {
     const { database, engine, create } = setup("classification");
     const { id: projectId } = await create();
-    const file = csv(
-      "source,text,label\n" +
-        Array.from({ length: 650 }, (_, index) => `000${index},输入内容 ${index},标签\n`).join(""),
+    const records = Array.from({ length: 650 }, (_, index) =>
+      (index + 1) % 50 === 0 ? null : { text: `样本 ${index + 1}`, label: "支持" },
     );
+    const file = json(records);
     const controller = new AbortController();
     await expect(
       engine.run(
@@ -298,17 +408,65 @@ describe("training data workflow", () => {
       ),
     ).rejects.toThrow();
     const paused = await engine.run("getProject", { projectId });
-    expect(paused.rawCount).toBeGreaterThan(0);
-    expect(paused.rawCount).toBeLessThan(650);
-    expect(paused.imports[0].status).toBe("paused");
+    const checkpoint = paused.imports[0];
+    expect(checkpoint).toMatchObject({
+      status: "paused",
+      lastLine: 1,
+      lastRecordNumber: checkpoint.processed,
+    });
+    expect(checkpoint.processed).toBeGreaterThan(0);
+    expect(checkpoint.processed).toBeLessThan(records.length);
 
     const reopened = createTrainingEngine({ database });
-    const applied = await reopened.run("importFile", { projectId, file });
-    expect(applied.project.rawCount).toBe(650);
-    expect(applied.project.imports).toHaveLength(1);
-    const raw = await reopened.run("listRows", { projectId, view: "raw" });
-    expect(raw.rows[0].original.source).toBe("0000");
+    const resumed = await reopened.run("importFile", { projectId, file });
+    expect(resumed.import).toMatchObject({
+      id: checkpoint.id,
+      status: "complete",
+      lastLine: 1,
+      lastRecordNumber: 650,
+      processed: 650,
+      accepted: 637,
+      rejected: 13,
+    });
+    expect(resumed.import.error).toBeUndefined();
+    expect(resumed.project.imports).toHaveLength(1);
+    const locations = [];
+    for (const view of ["raw", "rejected"]) {
+      let after = null;
+      do {
+        const page = await reopened.run("listRows", { projectId, view, after });
+        for (const { line, ordinal, recordNumber } of page.rows) {
+          expect(line).toBe(1);
+          expect(ordinal).toBe(recordNumber);
+          locations.push(recordNumber);
+        }
+        after = page.next;
+      } while (after !== null);
+    }
+    expect(locations.sort((a, b) => a - b)).toEqual(records.map((_, index) => index + 1));
     expect((await reopened.run("importFile", { projectId, file })).alreadyImported).toBe(true);
+  });
+
+  it("preserves earlier array siblings on structural failure without reporting completion", async () => {
+    const { engine, create } = setup("classification");
+    const { id: projectId } = await create();
+    const file = new File(['[{"text":"先前样本","label":"支持"},null,{'], "incomplete.json");
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(engine.run("importFile", { projectId, file })).rejects.toMatchObject({
+        code: "invalid_json_array",
+      });
+      const project = await engine.run("getProject", { projectId });
+      expect(project).toMatchObject({ rawCount: 1, rejectedCount: 1 });
+      expect(project.imports).toHaveLength(1);
+      expect(project.imports[0]).toMatchObject({
+        status: "failed",
+        errorCode: "invalid_json_array",
+        lastRecordNumber: 2,
+        processed: 2,
+      });
+      expect(project.imports[0].error).toBeTruthy();
+      expect(project.imports[0].finishedAt).toBeUndefined();
+    }
   });
 
   it("masks selected AI fields, rejects stale suggestions, and persists interrupted jobs", async () => {

@@ -42,6 +42,7 @@ const importStatus = {
   completed: "已完成",
   importing: "导入中",
   interrupted: "可续导",
+  paused: "可续导",
   cancelled: "已取消",
   failed: "导入失败",
 };
@@ -132,6 +133,10 @@ function useRows(call, project, view, status, query, version = 0) {
   };
 }
 
+function sourcePosition({ recordNumber, line, ordinal }) {
+  return recordNumber == null ? `第 ${line || ordinal} 行` : `第 ${recordNumber} 项`;
+}
+
 function DataTable({ data, view, columns, onSelect, selectedId, template }) {
   return (
     <>
@@ -140,7 +145,7 @@ function DataTable({ data, view, columns, onSelect, selectedId, template }) {
         <table className="tw-table" data-testid="training-table" aria-busy={data.loading}>
           <thead>
             <tr>
-              <th scope="col">行号</th>
+              <th scope="col">位置</th>
               {view === "rejected" ? (
                 <>
                   <th scope="col">来源</th>
@@ -177,16 +182,16 @@ function DataTable({ data, view, columns, onSelect, selectedId, template }) {
                   {onSelect ? (
                     <button
                       type="button"
-                      aria-label={"打开第 " + (row.line || row.ordinal) + " 行"}
+                      aria-label={"打开" + sourcePosition(row)}
                       onClick={(event) => {
                         event.stopPropagation();
                         onSelect(row);
                       }}
                     >
-                      {row.line || row.ordinal}
+                      {sourcePosition(row)}
                     </button>
                   ) : (
-                    row.line || row.ordinal
+                    sourcePosition(row)
                   )}
                 </td>
                 {view === "rejected" ? (
@@ -259,14 +264,14 @@ function DataTable({ data, view, columns, onSelect, selectedId, template }) {
   );
 }
 
-export function FileInput({ onImport, disabled, children = "选择 CSV 或 JSONL" }) {
+export function FileInput({ onImport, disabled, children = "选择数据文件" }) {
   return (
     <label className={"tw-button tw-file-button" + (disabled ? " tw-disabled" : "")}>
       <Upload size={16} aria-hidden="true" /> {children}
       <input
         data-testid="training-file"
         type="file"
-        accept=".csv,.jsonl,.ndjson,text/csv,application/x-ndjson"
+        accept=".csv,.jsonl,.ndjson,.json,text/csv,application/x-ndjson,application/json"
         disabled={disabled}
         onChange={(event) => {
           const file = event.target.files?.[0];
@@ -495,7 +500,7 @@ export function Preparation({ project, call, busy, onImport, onApply, onReview, 
           >
             <FileSpreadsheet size={26} strokeWidth={1.55} />
             <strong>拖放数据文件</strong>
-            <span>CSV 或 JSONL，UTF-8 编码</span>
+            <span>CSV、JSONL 或 JSON 数组，UTF-8 编码</span>
             <FileInput
               disabled={busy}
               onImport={(file) => {
@@ -513,11 +518,19 @@ export function Preparation({ project, call, busy, onImport, onApply, onReview, 
                   <li key={item.id}>
                     <span>{item.fileName || item.name || item.source || "数据文件"}</span>
                     <span>{importStatus[item.status] || item.status || ""}</span>
+                    {item.status === "failed" && item.error && (
+                      <p className="tw-muted">
+                        {item.error}
+                        {item.errorCode === "invalid_json_array" && item.processed > 0
+                          ? `已读取 ${fmt(item.processed)} 项，本批次尚不完整。`
+                          : ""}
+                      </p>
+                    )}
                   </li>
                 ))}
             </ul>
           )}
-          {imports.some((item) => item.status !== "complete" && item.status !== "completed") && (
+          {imports.some(({ status }) => status === "paused" || status === "interrupted") && (
             <p className="tw-muted">重新选择同一个文件，可从上次保存的位置继续。</p>
           )}
         </section>
@@ -647,7 +660,7 @@ export function Preparation({ project, call, busy, onImport, onApply, onReview, 
             <div className="tw-preview-list">
               {preview.rows.map((row) => (
                 <div key={row.id}>
-                  <span className="tw-muted">第 {row.line || row.ordinal} 行</span>
+                  <span className="tw-muted">{sourcePosition(row)}</span>
                   <code>{previewText(row.original)}</code>
                   <ArrowRight size={15} />
                   <code>{previewText(row.value || row.draft)}</code>
@@ -741,7 +754,7 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
   return (
     <section className="tw-panel tw-detail tw-stack" aria-label="样本审核">
       <div className="tw-panel-title">
-        <span className="tw-chip">#{row.line || row.ordinal}</span>
+        <span className="tw-chip">{sourcePosition(row)}</span>
         <h2>样本详情</h2>
         <Badge status={row.status} />
       </div>
@@ -752,7 +765,10 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
       <details className="tw-details">
         <summary>来源与原始记录</summary>
         <div>
-          <p className="tw-muted">{row.source}</p>
+          <p className="tw-muted">
+            {row.source}
+            {row.recordNumber != null && ` · 第 ${row.line} 行`}
+          </p>
           <pre>{JSON.stringify(row.original || {}, null, 2)}</pre>
         </div>
       </details>

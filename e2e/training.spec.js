@@ -176,6 +176,87 @@ test.describe("training workbench", () => {
     expect(consoleErrors).toEqual([]);
   });
 
+  test("keeps one review candidate per normalized answer without losing duplicate source groups", async ({
+    page,
+    consoleErrors,
+  }) => {
+    const prompt = "café 服务如何处理？";
+    const firstAnswer = "请走虚构途径甲。";
+    const secondAnswer = "请走虚构途径乙。";
+    const repeatedFirst = Array.from({ length: 105 }, (_, index) =>
+      index === 0
+        ? `000100, cafe\u0301 服务如何处理？ , ${firstAnswer} `
+        : `000200,${prompt},${firstAnswer}`,
+    );
+    const repeatedSecond = Array.from({ length: 4 }, () => `000300,${prompt},${secondAnswer}`);
+    const related = ["来源甲的独立工单", "来源乙的独立工单"];
+    const csv = [
+      "source,user,assistant",
+      ...repeatedFirst,
+      ...repeatedSecond,
+      `000100,${related[0]},请打开虚构工作台。`,
+      `000200,${related[1]},请打开虚构工作台。`,
+    ].join("\n");
+
+    await openWorkbench(page);
+    await createProject(page, "虚构客服冲突复核");
+    await importText(page, "duplicate-lineage.csv", csv);
+    await expect(training(page, "import-summary")).toContainText("111 条");
+    await training(page, "apply").click();
+    await training(page, "review").click();
+
+    const status = training(page, "status-filter");
+    await status.selectOption("conflict");
+    await expect(row(page, prompt)).toHaveCount(2);
+    await expect(row(page, firstAnswer)).toHaveCount(1);
+    await expect(row(page, secondAnswer)).toHaveCount(1);
+    await expect(training(page, "next")).toBeDisabled();
+    await status.selectOption("duplicate");
+    for (const [index, count] of [50, 50, 7].entries()) {
+      if (index > 0) await training(page, "next").click();
+      await expect(training(page, "table")).toHaveAttribute("aria-busy", "false");
+      await expect(row(page, prompt)).toHaveCount(count);
+    }
+    await expect(training(page, "next")).toBeDisabled();
+
+    await status.selectOption("conflict");
+    await row(page, secondAnswer).click();
+    await expect(training(page, "target")).toHaveValue(secondAnswer);
+    await training(page, "approve").click();
+    await expect(row(page, secondAnswer)).toHaveCount(0);
+    await status.selectOption("pending");
+    for (const question of related) {
+      await row(page, question).click();
+      await training(page, "approve").click();
+      await expect(row(page, question)).toHaveCount(0);
+    }
+
+    await training(page, "export").click();
+    await training(page, "validation-percent").fill("50");
+    const exported = asJsonl(await download(page, "train"));
+    const manifest = asJson(await download(page, "manifest"));
+    expect(exported).toHaveLength(3);
+    const matches = exported.filter(({ messages }) => messages[0].content === prompt);
+    expect(matches).toEqual([
+      {
+        messages: [
+          { role: "user", content: prompt },
+          { role: "assistant", content: secondAnswer },
+        ],
+      },
+    ]);
+    expect(manifest.counts).toMatchObject({
+      imported: 111,
+      approved: 3,
+      duplicate: 107,
+      conflict: 1,
+      train: 3,
+      validation: 0,
+    });
+    expect(manifest.split).toMatchObject({ groups: 1, validationPercent: 50 });
+    expect(consoleErrors).toEqual([]);
+  });
+
   test("keeps valid JSONL records around bad rows and restores a classification project", async ({
     page,
     consoleErrors,

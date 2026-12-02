@@ -81,6 +81,59 @@ describe("training data workflow", () => {
     ).rejects.toMatchObject({ code: "stale_export" });
   });
 
+  it("keeps one conflict representative per validated output across repeated source groups", async () => {
+    const { engine, create } = setup("classification");
+    const { id: projectId } = await create();
+    await engine.run("updateProject", { projectId, allowedLabels: ["甲", "乙"] });
+    const input = "café 工单";
+    const repeated = { first: 135, second: 138 };
+    const records = [
+      { source: "invalid-first", text: input, label: "范围外" },
+      { source: "A1", text: " cafe\u0301 工单\r\n ", label: " 甲 " },
+      ...Array.from({ length: repeated.first }, (_, i) => ({
+        source: `copy-A-${i}`,
+        text: input,
+        label: "甲",
+      })),
+      { source: "B1", text: input, label: "乙" },
+      ...Array.from({ length: repeated.second }, (_, i) => ({
+        source: `copy-B-${i}`,
+        text: input,
+        label: "乙",
+      })),
+      { source: "copy-A-134", text: "相关附件查询", label: "甲" },
+      { source: "copy-B-137", text: "相关售后查询", label: "乙" },
+      { source: "invalid-first", text: "处理进度查询", label: "甲" },
+    ];
+    await engine.run("importFile", { projectId, file: jsonl(lines(records)) });
+    const cleaned = await engine.run("applyRecipe", { projectId });
+    expect(cleaned.counts).toMatchObject({
+      conflict: 2,
+      duplicate: repeated.first + repeated.second,
+      invalid: 1,
+      pending: 3,
+    });
+    const conflicts = await engine.run("listRows", { projectId, status: "conflict" });
+    expect(conflicts.rows.map(({ ordinal, target }) => [ordinal, target])).toEqual([
+      [2, "甲"],
+      [repeated.first + 3, "乙"],
+    ]);
+
+    await engine.run("reviewRow", { projectId, rowId: 2, decision: "approved" });
+    await expect(
+      engine.run("reviewRow", {
+        projectId,
+        rowId: repeated.first + 3,
+        decision: "approved",
+      }),
+    ).rejects.toMatchObject({ code: "duplicate_approval" });
+    for (const rowId of [records.length - 2, records.length - 1, records.length]) {
+      await engine.run("reviewRow", { projectId, rowId, decision: "approved" });
+    }
+    const delivery = await engine.run("exportInfo", { projectId, validationPercent: 50 });
+    expect(delivery.split).toMatchObject({ groups: 1, train: 4, validation: 0 });
+  });
+
   it("resumes a paused import exactly once and restores locally after opening another engine", async () => {
     const { database, engine, create } = setup("classification");
     const { id: projectId } = await create();

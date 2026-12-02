@@ -166,6 +166,9 @@ export function buildManifest(info, files) {
       id: project.id,
       name: project.name,
       template: project.template,
+      ...(project.template === "preference"
+        ? { exportFormat: "trl-conversational-preference" }
+        : {}),
       snapshot: project.snapshot,
       recipeVersion: project.recipeVersion,
       mapping: project.mapping,

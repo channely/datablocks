@@ -1,5 +1,7 @@
 export const DEFAULT_TEMPLATE = "sft";
 export const INVALID_SFT_CONTEXT_ISSUE = "可选上下文必须为文本。";
+export const MISSING_PREFERENCE_CHOSEN_ISSUE = "偏好数据缺少优选答案。";
+export const MISSING_PREFERENCE_REJECTED_ISSUE = "偏好数据缺少对照答案。";
 
 export const DEFAULT_MAPPING = Object.freeze({
   user: "user",
@@ -9,6 +11,13 @@ export const DEFAULT_MAPPING = Object.freeze({
   messages: "messages",
   text: "text",
   label: "label",
+  group: "source",
+});
+
+const PREFERENCE_MAPPING = Object.freeze({
+  prompt: "prompt",
+  chosen: "chosen",
+  rejected: "rejected",
   group: "source",
 });
 
@@ -26,6 +35,7 @@ export const DEFAULT_RUBRIC = Object.freeze({
   sft: "根据用户问题给出准确、简明、可执行的回复。保留已知事实，信息不足时说明缺失条件，避免编造政策或承诺。",
   classification:
     "根据文本的主要意图选一个标签。遇到信息不足或多个标签都适用的情况，说明原因并交给人工复核。",
+  preference: "核对两条答案是否回答同一问题，并将更准确、完整且符合任务要求的答案列为优选。",
 });
 
 const FIELD_ALIASES = {
@@ -35,19 +45,33 @@ const FIELD_ALIASES = {
   messages: ["conversation", "对话", "消息"],
   text: ["content", "input", "prompt", "question", "文本", "内容", "输入", "问题"],
   label: ["category", "class", "target", "标签", "分类", "类别"],
+  prompt: ["instruction", "input", "question", "提示", "指令", "问题"],
+  chosen: ["preferred", "chosen_response", "preferred_response", "优选", "优选答案"],
+  rejected: ["dispreferred", "rejected_response", "对照", "对照答案"],
   group: ["source_id", "source_group", "group", "thread_id", "document_id", "来源", "来源组"],
 };
 
 const SFT_FIELDS = new Set(["user", "assistant", "system", "messages", "group"]);
 const CLASSIFICATION_FIELDS = new Set(["text", "label", "group"]);
+const PREFERENCE_FIELDS = new Set(["prompt", "chosen", "rejected", "group"]);
+
+function mappingDefaults(template) {
+  return template === "preference" ? PREFERENCE_MAPPING : DEFAULT_MAPPING;
+}
 
 export function defaultMapping(template = DEFAULT_TEMPLATE, columns = []) {
-  if (columns.length === 0) return { ...DEFAULT_MAPPING };
+  const defaults = mappingDefaults(template);
+  if (columns.length === 0) return { ...defaults };
 
   const byName = new Map(columns.map((column) => [column.trim().toLowerCase(), column]));
-  const fields = template === "classification" ? CLASSIFICATION_FIELDS : SFT_FIELDS;
+  const fields =
+    template === "classification"
+      ? CLASSIFICATION_FIELDS
+      : template === "preference"
+        ? PREFERENCE_FIELDS
+        : SFT_FIELDS;
   const mapping = Object.fromEntries(
-    Object.entries(DEFAULT_MAPPING).map(([field, name]) => {
+    Object.entries(defaults).map(([field, name]) => {
       if (!fields.has(field)) return [field, ""];
       const aliases = [name, ...FIELD_ALIASES[field]];
       const matched = aliases.find((alias) => byName.has(alias));
@@ -68,12 +92,16 @@ export function defaultMapping(template = DEFAULT_TEMPLATE, columns = []) {
 const EMAIL_PATTERN = /[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+/giu;
 const PHONE_PATTERN = /(?<![a-z0-9_])(?:\+86[ -]?)?1[3-9][0-9]{9}(?![a-z0-9_])/giu;
 
-function cleanText(value, recipe, redactions) {
+function normalizeText(value, recipe) {
   if (typeof value !== "string") return "";
   let text = value;
   if (recipe.normalizeUnicode) text = text.normalize("NFC");
   if (recipe.normalizeNewlines) text = text.replace(/\r\n?/gu, "\n");
   if (recipe.trim) text = text.trim();
+  return text;
+}
+
+function redactText(text, recipe, redactions) {
   if (recipe.redactEmail) {
     text = text.replace(EMAIL_PATTERN, () => {
       redactions.email += 1;
@@ -87,6 +115,10 @@ function cleanText(value, recipe, redactions) {
     });
   }
   return text;
+}
+
+function cleanText(value, recipe, redactions) {
+  return redactText(normalizeText(value, recipe), recipe, redactions);
 }
 
 function getField(row, name) {
@@ -135,6 +167,13 @@ function readMessages(row, mapping, issues) {
   };
 }
 
+function hasToolCalls(message) {
+  const calls = message?.tool_calls;
+  return (
+    message?.function_call != null || (calls != null && (!Array.isArray(calls) || calls.length > 0))
+  );
+}
+
 function processMessages({ messages, context }, recipe, redactions, issues) {
   if (!Array.isArray(messages) || messages.length === 0) {
     if (issues.length === 0) issues.push("对话需要包含至少一条消息。");
@@ -162,11 +201,7 @@ function processMessages({ messages, context }, recipe, redactions, issues) {
     } else if (!finalAssistant && !content.trim()) {
       issues.push(`第 ${index + 1} 条消息的内容为空。`);
     }
-    const calls = message?.tool_calls;
-    if (
-      message?.function_call != null ||
-      (calls != null && (!Array.isArray(calls) || calls.length > 0))
-    ) {
+    if (hasToolCalls(message)) {
       issues.push(`第 ${index + 1} 条消息包含工具调用，无法导出为纯文本对话。`);
     }
     const result = {
@@ -244,6 +279,85 @@ function processClassification(row, mapping, recipe, allowedLabels, redactions, 
   };
 }
 
+function isTextMessage(message, role) {
+  return message?.role === role && typeof message.content === "string" && !hasToolCalls(message);
+}
+
+function readPreferencePrompt(value, recipe, issues) {
+  if (Array.isArray(value) && value.length === 1 && isTextMessage(value[0], "user")) {
+    value = value[0].content;
+  }
+  if (value != null && typeof value !== "string") {
+    issues.push("偏好提示仅支持文本或一条用户消息。");
+    return "";
+  }
+  const prompt = normalizeText(value, recipe);
+  if (!prompt.trim()) issues.push("偏好数据缺少提示。");
+  return prompt;
+}
+
+function readPreferenceAnswer(value, { prompt, label, missingIssue, recipe, redactions, issues }) {
+  if (Array.isArray(value)) {
+    if (value.length === 1 && isTextMessage(value[0], "assistant")) {
+      value = value[0].content;
+    } else if (
+      value.length === 2 &&
+      isTextMessage(value[0], "user") &&
+      isTextMessage(value[1], "assistant")
+    ) {
+      // Compare before redaction so two distinct source prompts cannot match through shared masks.
+      if (!prompt.trim() || normalizeText(value[0].content, recipe) !== prompt) {
+        issues.push(`${label}分支的用户消息与偏好提示不一致。`);
+        return "";
+      }
+      value = value[1].content;
+    }
+  }
+  if (value != null && typeof value !== "string") {
+    issues.push(`${label}分支需要文本、单条助手消息或一组用户与助手消息。`);
+    return "";
+  }
+  const answer = cleanText(value, recipe, redactions);
+  if (!answer.trim()) {
+    issues.push(missingIssue);
+    return "";
+  }
+  return answer;
+}
+
+function processPreference(row, mapping, recipe, redactions, issues) {
+  const prompt = readPreferencePrompt(getField(row, mapping.prompt), recipe, issues);
+  const input = redactText(prompt, recipe, redactions);
+  const shared = { prompt, recipe, redactions, issues };
+  const target = readPreferenceAnswer(getField(row, mapping.chosen), {
+    ...shared,
+    label: "优选",
+    missingIssue: MISSING_PREFERENCE_CHOSEN_ISSUE,
+  });
+  const rejectedText = readPreferenceAnswer(getField(row, mapping.rejected), {
+    ...shared,
+    label: "对照",
+    missingIssue: MISSING_PREFERENCE_REJECTED_ISSUE,
+  });
+  checkInputLength(input.length, recipe, issues);
+  if (target && target.trim() === rejectedText.trim()) {
+    issues.push("优选与对照答案在清洗后相同。");
+  }
+
+  return {
+    draft: {
+      prompt: [{ role: "user", content: input }],
+      chosen: [{ role: "assistant", content: target }],
+      rejected: [{ role: "assistant", content: rejectedText }],
+    },
+    input,
+    target,
+    rejectedText,
+    inputKey: input.trim() ? input : "",
+    outputKey: target && rejectedText ? JSON.stringify([target, rejectedText]) : "",
+  };
+}
+
 /** Build a reviewable draft while retaining a separate, exportable value for valid rows. */
 export function processRow(
   row,
@@ -255,12 +369,28 @@ export function processRow(
     row = {};
     issues.push("数据记录必须是包含字段的对象。");
   }
-  const sourceMapping = { ...DEFAULT_MAPPING, ...mapping };
+  const sourceMapping = { ...mappingDefaults(template), ...mapping };
   const cleanRecipe = { ...DEFAULT_RECIPE, ...recipe };
-  const result =
-    template === "classification"
-      ? processClassification(row, sourceMapping, cleanRecipe, allowedLabels, redactions, issues)
-      : processMessages(readMessages(row, sourceMapping, issues), cleanRecipe, redactions, issues);
+  let result;
+  if (template === "classification") {
+    result = processClassification(
+      row,
+      sourceMapping,
+      cleanRecipe,
+      allowedLabels,
+      redactions,
+      issues,
+    );
+  } else if (template === "preference") {
+    result = processPreference(row, sourceMapping, cleanRecipe, redactions, issues);
+  } else {
+    result = processMessages(
+      readMessages(row, sourceMapping, issues),
+      cleanRecipe,
+      redactions,
+      issues,
+    );
+  }
   const source = getField(row, sourceMapping.group);
   const group =
     typeof source === "string" || typeof source === "number" ? String(source).trim() : "";
@@ -278,7 +408,7 @@ export function processRow(
 
 /** Review uses export-shaped fields even when the source used different field names. */
 export function validateValue(value, options) {
-  return processRow(value, { ...options, mapping: DEFAULT_MAPPING });
+  return processRow(value, { ...options, mapping: mappingDefaults(options?.template) });
 }
 
 /** FNV-1a over UTF-16 code units for repeatable sampling and split assignment. */

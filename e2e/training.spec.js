@@ -47,9 +47,10 @@ async function createProject(page, name, template = "sft") {
 }
 
 async function download(page, key) {
-  const event = page.waitForEvent("download");
-  await training(page, `download-${key}`).click();
-  const result = await event;
+  const [result] = await Promise.all([
+    page.waitForEvent("download", { timeout: 12_000 }),
+    training(page, `download-${key}`).click({ timeout: 12_000 }),
+  ]);
   const bytes = await readFile(await result.path());
   return { name: result.suggestedFilename(), bytes };
 }
@@ -467,6 +468,107 @@ test.describe("training workbench", () => {
     expect(manifest.sources).toMatchObject([
       { format: "json", processed: 3, accepted: 2, rejected: 1 },
     ]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test("reviews flat and conversational preferences and exports canonical DPO pairs", async ({
+    page,
+    consoleErrors,
+  }) => {
+    const flat = {
+      prompt: "如何查询虚构工单？",
+      chosen: "不检查工单。",
+      rejected: "打开演示记录查询。",
+    };
+    const native = {
+      prompt: "如何更新示例通知？",
+      chosen: "打开虚构通知设置。",
+      rejected: "跳过设置，直接关闭示例。",
+    };
+    const same = {
+      prompt: "如何给这个演示做记录？",
+      chosen: "按表单登记。",
+      rejected: " 按表单登记。 ",
+    };
+    const user = (content) => ({ role: "user", content });
+    const assistant = (content) => ({ role: "assistant", content });
+    const records = [
+      flat,
+      {
+        prompt: native.prompt,
+        chosen: [user(native.prompt), assistant(native.chosen)],
+        rejected: [user(native.prompt), assistant(native.rejected)],
+      },
+      same,
+    ];
+
+    await openWorkbench(page);
+    await createProject(page, "虚构偏好排序", "preference");
+    await importText(
+      page,
+      "ultrafeedback-format.jsonl",
+      records.map((record) => JSON.stringify(record)).join("\n"),
+    );
+    await expect(training(page, "import-summary")).toContainText("有效 3 条");
+    for (const field of ["prompt", "chosen", "rejected"]) {
+      await expect(training(page, `map-${field}`)).toHaveValue(field);
+    }
+    await training(page, "apply").click();
+    await training(page, "review").click();
+
+    const status = training(page, "status-filter");
+    await status.selectOption("invalid");
+    await expect(training(page, "row")).toHaveCount(1);
+    await expect(row(page, same.prompt)).toHaveCount(1);
+    await row(page, same.prompt).click();
+    await expect(training(page, "target")).toHaveValue(same.chosen);
+    await expect(training(page, "rejected-target")).toHaveValue(same.chosen);
+    await expect(training(page, "approve")).toBeDisabled();
+
+    await status.selectOption("pending");
+    await expect(training(page, "row")).toHaveCount(2);
+    await row(page, flat.prompt).click();
+    await expect(training(page, "target")).toHaveValue(flat.chosen);
+    await expect(training(page, "rejected-target")).toHaveValue(flat.rejected);
+    await training(page, "swap-pair").click();
+    await expect(training(page, "target")).toHaveValue(flat.rejected);
+    await expect(training(page, "rejected-target")).toHaveValue(flat.chosen);
+    await training(page, "approve").click();
+    await expect(row(page, flat.prompt)).toHaveCount(0);
+
+    await row(page, native.prompt).click();
+    await expect(training(page, "target")).toHaveValue(native.chosen);
+    await expect(training(page, "rejected-target")).toHaveValue(native.rejected);
+    await training(page, "approve").click();
+    await expect(row(page, native.prompt)).toHaveCount(0);
+
+    await training(page, "quality").click();
+    await training(page, "qa-sample").click();
+    await expect(training(page, "qa-chosen")).toHaveCount(2);
+    await expect(training(page, "qa-rejected")).toHaveCount(2);
+    await expect(training(page, "qa-chosen").filter({ hasText: flat.rejected })).toHaveCount(1);
+    await expect(training(page, "qa-rejected").filter({ hasText: flat.chosen })).toHaveCount(1);
+
+    await training(page, "export").click();
+    await training(page, "validation-percent").fill("0");
+    expect(asJsonl(await download(page, "train"))).toEqual([
+      {
+        prompt: [user(flat.prompt)],
+        chosen: [assistant(flat.rejected)],
+        rejected: [assistant(flat.chosen)],
+      },
+      {
+        prompt: [user(native.prompt)],
+        chosen: [assistant(native.chosen)],
+        rejected: [assistant(native.rejected)],
+      },
+    ]);
+    const manifest = asJson(await download(page, "manifest"));
+    expect(manifest.project).toMatchObject({
+      template: "preference",
+      mapping: { prompt: "prompt", chosen: "chosen", rejected: "rejected" },
+    });
+    expect(manifest.counts).toMatchObject({ imported: 3, approved: 2, invalid: 1, train: 2 });
     expect(consoleErrors).toEqual([]);
   });
 

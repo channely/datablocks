@@ -139,6 +139,110 @@ describe("training data workflow", () => {
     expect(delivery.split).toMatchObject({ groups: 1, train: 4, validation: 0 });
   });
 
+  it("reviews native and flat preference pairs, preserves split groups, and disables AI jobs", async () => {
+    const { database, engine, create } = setup("preference");
+    const { id: projectId, rubric } = await create();
+    expect(rubric).toBeTruthy();
+    const prompt = "总结 café 工单";
+    const chosen = "已确认工单状态";
+    const rejected = "推测没有后续处理";
+    const records = [
+      { prompt, chosen, rejected, source: "来源甲" },
+      {
+        prompt: [user(" 总结 cafe\u0301 工单 ")],
+        chosen: [assistant(rejected)],
+        rejected: [assistant(chosen)],
+        source: "来源乙",
+      },
+      { prompt, chosen, rejected, source: "来源丙" },
+      { prompt: "乙独立问题", chosen: "公开渠道", rejected: "仅在复盘记录可见", source: "来源乙" },
+      { prompt: "丙独立问题", chosen: "登录工作台", rejected: "推测已经处理", source: "来源丙" },
+      { prompt: "需要补全的问题", chosen: "先查看工单", rejected: null, source: "来源丁" },
+    ];
+    const { project } = await engine.run("importFile", {
+      projectId,
+      file: new File([JSON.stringify(records)], "preferences.json"),
+    });
+    expect(project.mapping).toMatchObject({
+      prompt: "prompt",
+      chosen: "chosen",
+      rejected: "rejected",
+      group: "source",
+    });
+    const profile = await engine.run("profile", { projectId });
+    expect(profile.missing).toContainEqual({ field: "rejected", column: "rejected", count: 1 });
+
+    const prepared = await engine.run("applyRecipe", { projectId });
+    expect(prepared.counts).toMatchObject({ pending: 3, conflict: 2, duplicate: 1 });
+    const processed = await engine.run("profile", { projectId, view: "processed" });
+    expect(processed.missing).toContainEqual({ field: "rejectedText", column: "", count: 1 });
+    const found = await engine.run("listRows", { projectId, query: "仅在复盘记录可见" });
+    expect(found.rows).toMatchObject([
+      { id: "4", target: "公开渠道", rejectedText: "仅在复盘记录可见" },
+    ]);
+    expect(await engine.run("selectAiRows", { projectId })).toMatchObject({
+      template: "preference",
+      rows: [],
+    });
+    await expect(
+      engine.run("startAiJob", { projectId, model: "qwen-plus", rowIds: [4] }),
+    ).rejects.toMatchObject({ code: "ai_unsupported_template" });
+    expect(await engine.run("getAiJobs", { projectId })).toEqual([]);
+
+    const approved = {
+      prompt: [user(prompt)],
+      chosen: [{ role: "assistant", content: "已经复核工单状态" }],
+      rejected: [{ role: "assistant", content: rejected }],
+    };
+    await expect(
+      engine.run("reviewRow", {
+        projectId,
+        rowId: 1,
+        decision: "approved",
+        value: { ...approved, chosen: approved.rejected },
+      }),
+    ).rejects.toMatchObject({ code: "row_invalid" });
+    const revised = await engine.run("reviewRow", {
+      projectId,
+      rowId: 1,
+      decision: "approved",
+      value: approved,
+    });
+    expect(revised.row).toMatchObject({ value: approved, rejectedText: rejected });
+    await expect(
+      engine.run("reviewRow", { projectId, rowId: 2, decision: "approved" }),
+    ).rejects.toMatchObject({ code: "duplicate_approval" });
+    for (const rowId of [4, 5]) {
+      await engine.run("reviewRow", { projectId, rowId, decision: "approved" });
+    }
+
+    const reopened = createTrainingEngine({ database });
+    const { snapshot, split } = await reopened.run("exportInfo", {
+      projectId,
+      validationPercent: 50,
+    });
+    expect(split).toMatchObject({
+      groups: 1,
+      train: 3,
+      validation: 0,
+      policy: "source-and-exact-input-v1",
+    });
+    const train = await reopened.run("exportPage", { projectId, snapshot, split: "train" });
+    expect(train.lines.map((line) => JSON.parse(line))).toEqual([
+      approved,
+      {
+        prompt: [user(records[3].prompt)],
+        chosen: [{ role: "assistant", content: records[3].chosen }],
+        rejected: [{ role: "assistant", content: records[3].rejected }],
+      },
+      {
+        prompt: [user(records[4].prompt)],
+        chosen: [{ role: "assistant", content: records[4].chosen }],
+        rejected: [{ role: "assistant", content: records[4].rejected }],
+      },
+    ]);
+  });
+
   it("keeps shared supervised prompts and linked source groups in the same streamed split", async () => {
     const { engine, create } = setup();
     const { id: projectId } = await create();

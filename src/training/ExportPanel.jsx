@@ -128,6 +128,9 @@ export default function ExportPanel({ project, call, refresh }) {
           ? "同一来源组或共享训练提示的会话归入同一数据集。"
           : "同一来源组或有相同输入的记录归入同一数据集。"}
       </p>
+      {project.template === "preference" && (
+        <p className="tw-muted">按 TRL 对话偏好格式导出，每行保存提示、偏好答案和对照答案。</p>
+      )}
       <p>
         {ready
           ? `${project.counts.approved.toLocaleString("zh-CN")} 条记录可交付 · 清洗版本 ${project.recipeVersion}`

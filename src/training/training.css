@@ -439,6 +439,15 @@ pre {
 .tw-review-grid {
   grid-template-columns: minmax(0, 1.3fr) minmax(300px, 0.7fr);
 }
+.tw-preference-review {
+  grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
+}
+.tw-preference-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 10px;
+  align-items: start;
+}
 .tw-stack {
   display: grid;
   align-content: start;
@@ -805,6 +814,24 @@ pre {
 }
 .tw-qa-row small {
   color: #4267ae;
+}
+.tw-qa-pair {
+  margin: 8px 0;
+}
+.tw-qa-pair > div {
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--tw-border);
+  border-radius: 6px;
+}
+.tw-qa-pair h3 {
+  font-size: 13px;
+}
+.tw-qa-pair p {
+  max-height: 160px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 @media (max-width: 1050px) {

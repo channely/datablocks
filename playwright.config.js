@@ -11,6 +11,12 @@ import { defineConfig, devices } from "@playwright/test";
 
 const PORT = 4173;
 const CI = Boolean(process.env.CI);
+const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXEC_PATH;
+const chromium = {
+  ...devices["Desktop Chrome"],
+  viewport: { width: 1600, height: 1000 },
+  ...(executablePath ? { launchOptions: { executablePath } } : {}),
+};
 
 export default defineConfig({
   testDir: "e2e",
@@ -31,13 +37,13 @@ export default defineConfig({
     {
       name: "chromium",
       testIgnore: /perf\.spec\.js/,
-      use: { ...devices["Desktop Chrome"], viewport: { width: 1600, height: 1000 } },
+      use: chromium,
     },
     {
       name: "perf",
       testMatch: /perf\.spec\.js/,
       dependencies: ["chromium"],
-      use: { ...devices["Desktop Chrome"], viewport: { width: 1600, height: 1000 } },
+      use: chromium,
     },
   ],
   webServer: {

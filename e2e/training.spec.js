@@ -1,0 +1,332 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { expect, test } from "./fixtures.js";
+
+const training = (page, key) => page.getByTestId(`training-${key}`);
+const row = (page, content) => training(page, "row").filter({ hasText: content });
+const api = "**/api/bailian";
+const mockToken = "fixture-only-access-token";
+const mockGateway = {
+  available: true,
+  model: "qwen-plus",
+  models: ["qwen-plus"],
+  maxRowsByFormat: { sft: 200, classification: 200 },
+  maxTextLength: 6_000,
+  maxRubricLength: 6_000,
+  maxPayloadBytes: 5_000_000,
+  region: "华北2（北京）",
+};
+
+async function openWorkbench(page, status = { available: false }) {
+  // Exercise standard downloads under headless Chromium without opening a native file picker.
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "showSaveFilePicker", { configurable: true, value: undefined });
+  });
+  await page.route(`${api}/status`, (route) => route.fulfill({ json: status }));
+  await page.goto("./training.html");
+}
+
+async function importText(page, name, content) {
+  const input = training(page, "file");
+  await expect(input).toBeEnabled();
+  await input.setInputFiles({
+    name,
+    mimeType: name.endsWith(".csv") ? "text/csv" : "application/x-ndjson",
+    buffer: Buffer.from(content),
+  });
+  await expect(training(page, "import-summary")).toBeVisible();
+}
+
+async function createProject(page, name, template = "sft") {
+  await training(page, "project-name").fill(name);
+  await training(page, "template").selectOption(template);
+  await training(page, "create").click();
+}
+
+async function download(page, key) {
+  const event = page.waitForEvent("download");
+  await training(page, `download-${key}`).click();
+  const result = await event;
+  const bytes = await readFile(await result.path());
+  return { name: result.suggestedFilename(), bytes };
+}
+
+const asJsonl = ({ bytes }) => bytes.toString("utf8").split("\n").filter(Boolean).map(JSON.parse);
+const asJson = ({ bytes }) => JSON.parse(bytes.toString("utf8"));
+
+test.describe("training workbench", () => {
+  test("opens from the canvas without leaving the project base path", async ({ page }) => {
+    await page.route(`${api}/status`, (route) => route.fulfill({ json: { available: false } }));
+    await page.goto("./");
+    await page.getByTestId("training-link").click();
+    await expect(page).toHaveURL(/\/datablocks\/training\.html$/);
+    await expect(page.getByRole("heading", { name: "训练数据工作台", exact: true })).toBeVisible();
+  });
+
+  test("cleans quoted CSV, surfaces conflicts, and exports reviewed data with a verifiable split", async ({
+    page,
+    consoleErrors,
+  }) => {
+    const groupNames = [
+      "配送-华北",
+      "账户-海外",
+      "电子发票",
+      "售后-3C",
+      "活动-五月",
+      "订单-自提",
+      "退款-会员",
+      "地址-华东",
+      "物料-诊断",
+      "帮助-夜间",
+      "故障复盘",
+      "资料迁移",
+    ];
+    const groupRows = groupNames.flatMap((group) => [
+      `${group},${group}的申请入口,请打开虚构工作台并选择对应入口。`,
+      `${group},${group}的进度查询,请从虚构工作台查看处理记录。`,
+    ]);
+    const csv = [
+      "source,user,assistant",
+      '000123," 虚构工单的第一行\n中文补充行 ",标准答复',
+      '000123,"虚构工单的第一行\n中文补充行",标准答复',
+      "000456,如何变更虚构服务,请走途径甲。",
+      "000456,如何变更虚构服务,请走途径乙。",
+      "000456,待审核样本不进入交付,等待审核。",
+      `${groupNames[0]},跨来源复用的虚构对话,请查看虚构通知页面。`,
+      `${groupNames[1]},跨来源复用的虚构对话,请查看虚构通知页面。`,
+      ...groupRows,
+    ].join("\n");
+
+    await openWorkbench(page);
+    await createProject(page, "虚构工单问答");
+    await importText(page, "fixture.csv", csv);
+    await expect(training(page, "table")).toContainText("000123");
+    await expect(training(page, "table")).toContainText("中文补充行");
+    await training(page, "apply").click();
+    await training(page, "review").click();
+
+    const status = training(page, "status-filter");
+    await status.selectOption("duplicate");
+    await expect(training(page, "row")).toHaveCount(2);
+    await expect(row(page, "中文补充行")).toHaveCount(1);
+    await expect(row(page, "跨来源复用的虚构对话")).toHaveCount(1);
+    await status.selectOption("conflict");
+    await expect(training(page, "row")).toHaveCount(2);
+    await status.selectOption("pending");
+
+    for (const prompt of [
+      "虚构工单的第一行",
+      ...groupNames.flatMap((group) => [`${group}的申请入口`, `${group}的进度查询`]),
+    ]) {
+      await row(page, prompt).click();
+      await training(page, "approve").click();
+      await expect(row(page, prompt)).toHaveCount(0);
+    }
+
+    await page.reload();
+    await training(page, "review").click();
+    await status.selectOption("approved");
+    await expect(row(page, "虚构工单的第一行")).toHaveCount(1);
+    await training(page, "quality").click();
+    await training(page, "qa-sample").click();
+    await training(page, "qa-pass").first().click();
+    await expect(training(page, "qa-stats")).toContainText("已复核 1 条");
+
+    await training(page, "export").click();
+    await training(page, "validation-percent").fill("50");
+    const train = await download(page, "train");
+    const validation = await download(page, "validation");
+    const manifest = asJson(await download(page, "manifest"));
+    const trainRows = asJsonl(train);
+    const validationRows = asJsonl(validation);
+    const mergedRows = [...trainRows, ...validationRows];
+
+    expect(trainRows.length).toBeGreaterThan(0);
+    expect(validationRows.length).toBeGreaterThan(0);
+    expect(mergedRows).toHaveLength(groupRows.length + 1);
+    const prompts = (rows) =>
+      rows.map(({ messages }) => messages.find(({ role }) => role === "user").content);
+    expect(prompts(mergedRows)).toContain("虚构工单的第一行\n中文补充行");
+    expect(prompts(mergedRows)).not.toContain("如何变更虚构服务");
+    expect(prompts(mergedRows)).not.toContain("待审核样本不进入交付");
+    for (const group of groupNames) {
+      const inTrain = prompts(trainRows).filter((text) => text.startsWith(`${group}的`));
+      const inValidation = prompts(validationRows).filter((text) => text.startsWith(`${group}的`));
+      expect([inTrain.length, inValidation.length].sort()).toEqual([0, 2]);
+    }
+    expect(prompts(trainRows).some((text) => text.startsWith(groupNames[0]))).toBe(
+      prompts(trainRows).some((text) => text.startsWith(groupNames[1])),
+    );
+
+    expect(manifest.version).toBeDefined();
+    expect(manifest.quality).toMatchObject({ pass: 1 });
+    expect(manifest.split).toMatchObject({ validationPercent: 50 });
+    for (const [split, file, records] of [
+      ["train", train, trainRows],
+      ["validation", validation, validationRows],
+    ]) {
+      expect(manifest.files).toContainEqual(
+        expect.objectContaining({
+          split,
+          rows: records.length,
+          sha256: createHash("sha256").update(file.bytes).digest("hex"),
+        }),
+      );
+    }
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test("keeps valid JSONL records around bad rows and restores a classification project", async ({
+    page,
+    consoleErrors,
+  }) => {
+    await openWorkbench(page);
+    await createProject(page, "虚构工单分类", "classification");
+    const jsonl = [
+      JSON.stringify({ source: "000007", text: "   怎么更新虚构账号？  ", label: "账号" }),
+      '{"invalid":',
+      "[7, 8]",
+      JSON.stringify({ source: "000008", text: "   怎么查看虚构货运？  ", label: "物流" }),
+    ].join("\n");
+    await importText(page, "fixture.jsonl", jsonl);
+    await expect(training(page, "import-summary")).toContainText(/(?:坏行|拒绝|拒收)\D*2/);
+    await expect(training(page, "table")).toContainText("000007");
+    await training(page, "view-rejected").click();
+    await expect(training(page, "row")).toHaveCount(2);
+    await expect(training(page, "table")).toContainText("不是有效的 JSON");
+    await expect(training(page, "table")).toContainText("必须是一个对象");
+    await training(page, "view-raw").click();
+    await training(page, "apply").click();
+    await training(page, "review").click();
+    await row(page, "怎么更新虚构账号？").click();
+    await expect(training(page, "target")).toHaveValue("账号");
+    await training(page, "target").press("Control+Enter");
+    await expect(row(page, "怎么更新虚构账号？")).toHaveCount(0);
+
+    await page.reload();
+    await training(page, "review").click();
+    await training(page, "status-filter").selectOption("approved");
+    await expect(training(page, "row")).toHaveCount(1);
+    await expect(training(page, "row").first()).toContainText("怎么更新虚构账号？");
+    await training(page, "export").click();
+    await training(page, "validation-percent").fill("0");
+    expect(asJsonl(await download(page, "train"))).toEqual([
+      { text: "怎么更新虚构账号？", label: "账号" },
+    ]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test("keeps mocked AI suggestions pending until a person applies and approves them", async ({
+    page,
+    consoleErrors,
+  }) => {
+    const submitted = [];
+    const suggestedAnswer = "模拟回复。请从虚构系统的记录页面确认。";
+    await page.route(`${api}/annotate`, (route) => {
+      const payload = route.request().postDataJSON();
+      submitted.push(payload);
+      return route.fulfill({
+        json: {
+          format: "sft",
+          model: "qwen-plus",
+          suggestions: payload.rows.map(({ id }) => ({
+            id,
+            answer: suggestedAnswer,
+            reason: "模拟依据",
+          })),
+          usage: { inputTokens: 40, outputTokens: 30, totalTokens: 70 },
+        },
+      });
+    });
+
+    await openWorkbench(page, mockGateway);
+    await createProject(page, "虚构工单试标");
+    await importText(
+      page,
+      "ai-fixture.csv",
+      "source,user,assistant\nprivate-source,如何更新虚构记录？,原始回复",
+    );
+    await training(page, "apply").click();
+    await training(page, "ai").click();
+    await training(page, "ai-token").fill(mockToken);
+    await training(page, "ai-confirm").check();
+    await training(page, "ai-run").click();
+    await expect.poll(() => submitted.length).toBe(1);
+    await expect(training(page, "ai-progress")).toContainText("已保存 1/1");
+    expect(JSON.stringify(submitted[0])).toContain("如何更新虚构记录？");
+    expect(JSON.stringify(submitted[0])).not.toContain("private-source");
+
+    await training(page, "review").click();
+    await row(page, "如何更新虚构记录？").click();
+    await expect(training(page, "ai-suggestion")).toContainText(suggestedAnswer);
+    await expect(training(page, "target")).toHaveValue("原始回复");
+
+    await page.reload();
+    await training(page, "review").click();
+    await training(page, "status-filter").selectOption("pending");
+    await row(page, "如何更新虚构记录？").click();
+    await expect(training(page, "ai-suggestion")).toContainText(suggestedAnswer);
+    await training(page, "ai-apply").click();
+    await expect(training(page, "target")).toHaveValue(suggestedAnswer);
+    await training(page, "approve").click();
+    await training(page, "status-filter").selectOption("approved");
+    await expect(row(page, "如何更新虚构记录？")).toHaveCount(1);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test("retains completed AI suggestions when a later batch hits its rate limit", async ({
+    page,
+    consoleErrors,
+  }) => {
+    const requests = [];
+    await page.route(`${api}/annotate`, (route) => {
+      const payload = route.request().postDataJSON();
+      requests.push(payload.rows.map(({ text }) => text));
+      if (requests.length === 2) {
+        return route.fulfill({
+          status: 429,
+          json: { error: { code: "gateway_rate_limit", message: "模拟网关限流" } },
+        });
+      }
+      return route.fulfill({
+        json: {
+          format: "sft",
+          model: "qwen-plus",
+          suggestions: payload.rows.map(({ id }) => ({
+            id,
+            answer: "独立示例建议。",
+            reason: "示例",
+          })),
+          usage: { inputTokens: 50, outputTokens: 20, totalTokens: 70 },
+        },
+      });
+    });
+    await openWorkbench(page, { ...mockGateway, maxRowsByFormat: { sft: 1, classification: 200 } });
+    await createProject(page, "虚构工单续跑");
+    await importText(
+      page,
+      "ai-resume.csv",
+      "source,user,assistant\nfirst,第一条虚构问题,第一条原始回复\nsecond,第二条虚构问题,第二条原始回复",
+    );
+    await training(page, "apply").click();
+    await training(page, "ai").click();
+    await training(page, "ai-token").fill(mockToken);
+    await training(page, "ai-confirm").check();
+    await training(page, "ai-run").click();
+    await expect(training(page, "ai-progress")).toContainText(/已暂停 · 已保存 1\/2/);
+    expect(requests).toEqual([["第一条虚构问题"], ["第二条虚构问题"]]);
+
+    await page.reload();
+    await training(page, "ai").click();
+    await page.getByRole("button", { name: "预览剩余记录" }).click();
+    await expect(training(page, "ai-token")).toHaveValue("");
+    await training(page, "ai-token").fill(mockToken);
+    await expect(training(page, "ai-run")).toBeDisabled();
+    await training(page, "ai-confirm").check();
+    await training(page, "ai-run").click();
+    await expect(training(page, "ai-progress")).toContainText(/已完成 · 已保存 1\/1/);
+    expect(requests).toEqual([["第一条虚构问题"], ["第二条虚构问题"], ["第二条虚构问题"]]);
+    await expect(page.getByRole("button", { name: "预览剩余记录" })).toHaveCount(0);
+    expect(consoleErrors.filter((message) => !message.includes("status of 429"))).toEqual([]);
+  });
+});

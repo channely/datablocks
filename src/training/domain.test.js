@@ -1,0 +1,196 @@
+import { describe, expect, it } from "vitest";
+import { defaultMapping, hashString, processRow, validateValue } from "./domain";
+
+describe("training field mapping", () => {
+  it("detects aliases while retaining the exact source names", () => {
+    expect(defaultMapping("sft", ["Prompt", " 回复 ", "source_id", " extra "])).toMatchObject({
+      user: "Prompt",
+      assistant: " 回复 ",
+      group: "source_id",
+      messages: "",
+      text: "",
+    });
+    expect(defaultMapping("classification", ["问题", "LABEL", "来源组"])).toMatchObject({
+      text: "问题",
+      label: "LABEL",
+      group: "来源组",
+    });
+  });
+});
+
+describe("SFT records", () => {
+  it("normalizes mapped fields without modifying source text or stripping identifier zeroes", () => {
+    const source = {
+      context: " 系统 ",
+      prompt: " cafe\u0301\r\n说明 ",
+      reply: " 答案 ",
+      id: "001",
+    };
+    const row = processRow(source, {
+      mapping: { user: "prompt", assistant: "reply", system: "context", group: "id" },
+    });
+    expect(row.value).toEqual({
+      messages: [
+        { role: "system", content: "系统" },
+        { role: "user", content: "café\n说明" },
+        { role: "assistant", content: "答案" },
+      ],
+    });
+    expect(row.groupKey).toBe('["source","001"]');
+    expect(source.prompt).toBe(" cafe\u0301\r\n说明 ");
+  });
+
+  it("keeps the native conversation and compares its full history and final answer separately", () => {
+    const messages = [
+      { role: "user", content: "问候" },
+      { role: "assistant", content: "您好" },
+      { role: "user", content: "如何修改密码？" },
+      { role: "assistant", content: "请打开账户设置。" },
+    ];
+    const original = processRow({ messages });
+    const alternate = processRow({
+      messages: JSON.stringify([
+        ...messages.slice(0, -1),
+        { role: "assistant", content: "请打开登录页面。" },
+      ]),
+    });
+    const differentPrompt = processRow({
+      messages: [{ role: "system", content: "产品帮助" }, ...messages],
+    });
+
+    expect(original.value).toEqual({ messages });
+    expect(original.input).toBe("如何修改密码？");
+    expect(original.inputKey).toBe(alternate.inputKey);
+    expect(original.groupKey).toBe(alternate.groupKey);
+    expect(original.outputKey).not.toBe(alternate.outputKey);
+    expect(original.inputKey).not.toBe(differentPrompt.inputKey);
+  });
+
+  it("retains an incomplete prompt as a draft for later review without making it exportable", () => {
+    const row = processRow({ messages: [{ role: "user", content: "如何办理退货？" }] });
+    expect(row.value).toBeNull();
+    expect(row.input).toBe("如何办理退货？");
+    expect(row.issues).toEqual(["对话缺少最后一条助手回复。"]);
+    expect(row.draft.messages.at(-1)).toEqual({ role: "assistant", content: "" });
+    const reviewed = validateValue({
+      messages: [row.draft.messages[0], { role: "assistant", content: "请打开订单详情。" }],
+    });
+    expect(reviewed.value).toEqual(reviewed.draft);
+    expect(reviewed.inputKey).toBe(row.inputKey);
+  });
+
+  it("preserves native assistant weights, with a shared prompt group for different weights", () => {
+    const messages = [
+      { role: "user", content: "问题" },
+      { role: "assistant", content: "之前的回复", weight: 0 },
+      { role: "user", content: "补充问题" },
+      { role: "assistant", content: "最终回复" },
+    ];
+    const original = processRow({ messages });
+    const alternate = processRow({
+      messages: messages.map((message) =>
+        message.weight === 0 ? { ...message, weight: 1 } : message,
+      ),
+    });
+    expect(original.value).toEqual({ messages });
+    expect(original.inputKey).toBe(alternate.inputKey);
+    expect(original.outputKey).not.toBe(alternate.outputKey);
+  });
+
+  it("checks the cleaned prompt length, including system text and UTF-16 units", () => {
+    const source = { system: " xy ", user: " 🙂 ", assistant: "较长的最终回复" };
+    expect(processRow(source, { recipe: { minLength: 4, maxLength: 4 } }).value).not.toBeNull();
+    const long = processRow(source, { recipe: { maxLength: 3 } });
+    expect(long.value).toBeNull();
+    expect(long.issues).toEqual(["清洗后输入长度为 4，超过上限 3。"]);
+    expect(long.draft.messages.at(-1).content).toBe(source.assistant);
+  });
+
+  it.each([
+    null,
+    { messages: "[" },
+    { user: 123, assistant: "回复" },
+    { messages: [{ role: "assistant", content: "回复" }] },
+    { messages: [{ role: "user", content: [{ type: "image" }] }] },
+    {
+      messages: [
+        { role: "user", content: " " },
+        { role: "assistant", content: "回复" },
+      ],
+    },
+    {
+      messages: [
+        { role: "user", content: "问题" },
+        { role: "system", content: "系统" },
+      ],
+    },
+    {
+      messages: [
+        { role: "user", content: "问题" },
+        { role: "assistant", content: "回复", tool_calls: [{ id: "example-tool-call" }] },
+      ],
+    },
+    {
+      messages: [
+        { role: "user", content: "问题" },
+        { role: "assistant", content: "回复", weight: 0 },
+      ],
+    },
+  ])("rejects invalid roles, structure, and non-text content (%j)", (source) => {
+    expect(processRow(source).value).toBeNull();
+    expect(processRow(source).issues.length).toBeGreaterThan(0);
+  });
+});
+
+describe("classification records", () => {
+  it("uses the normalized label allowlist and surfaces conflicting targets by input key", () => {
+    const options = { template: "classification", allowedLabels: "订单，退换\n物流" };
+    const first = processRow({ text: " 跟踪订单 ", label: " 订单 " }, options);
+    const alternate = processRow({ text: "跟踪订单", label: "物流" }, options);
+    const invalid = processRow({ text: "跟踪订单", label: "其它" }, options);
+    expect(first.value).toEqual({ text: "跟踪订单", label: "订单" });
+    expect(first.inputKey).toBe(alternate.inputKey);
+    expect(first.outputKey).not.toBe(alternate.outputKey);
+    expect(invalid.value).toBeNull();
+    expect(invalid.issues).toEqual(["分类标签不在允许列表中。"]);
+  });
+
+  it("leaves classification input intact when it falls below the configured minimum", () => {
+    const short = processRow(
+      { text: " a ", label: "很长的标签" },
+      { template: "classification", recipe: { minLength: 2 } },
+    );
+    expect(short.value).toBeNull();
+    expect(short.issues).toEqual(["清洗后输入长度为 1，短于下限 2。"]);
+    expect(short.draft.text).toBe("a");
+  });
+
+  it("masks configured email and mobile patterns only when enabled", () => {
+    const data = { text: "邮箱 demo@example.test，手机号 +86 13800138000。", label: "账户" };
+    const original = processRow(data, { template: "classification" });
+    const masked = processRow(data, {
+      template: "classification",
+      recipe: { redactEmail: true, redactPhone: true },
+    });
+    expect(original.value.text).toBe(data.text);
+    expect(original.redactions).toEqual({ email: 0, phone: 0 });
+    expect(masked.value.text).toBe("邮箱 [邮箱]，手机号 [手机号]。");
+    expect(masked.redactions).toEqual({ email: 1, phone: 1 });
+  });
+
+  it("keeps a literal input group separate from a matching source ID", () => {
+    const options = { template: "classification" };
+    const input = { text: "同一工单", label: "订单" };
+    expect(processRow(input, options).groupKey).not.toBe(
+      processRow({ ...input, source: input.text }, options).groupKey,
+    );
+  });
+});
+
+describe("training group hash", () => {
+  it("returns a reproducible unsigned hash", () => {
+    expect(hashString("a")).toBe(0xe40c292c);
+    expect(hashString("seed:示例")).toBe(hashString("seed:示例"));
+    expect(hashString("seed:示例")).not.toBe(hashString("other:示例"));
+  });
+});

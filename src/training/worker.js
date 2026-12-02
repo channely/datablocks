@@ -285,6 +285,7 @@ function derive(raw, recipeSettings, version) {
     id: String(raw.ordinal),
     source: raw.source,
     line: raw.line,
+    ...(raw.recordNumber === undefined ? {} : { recordNumber: raw.recordNumber }),
     version,
     revision: 1,
     value: parsed.value,
@@ -309,12 +310,34 @@ function nextImport({ file, digest, format }) {
     format,
     size: file.size,
     lastLine: 0,
+    ...(format === "json" ? { lastRecordNumber: 0 } : {}),
     processed: 0,
     accepted: 0,
     rejected: 0,
     status: "importing",
     createdAt: now(),
   };
+}
+
+function uncommittedRecords(batch, position, checkpoint) {
+  const records = [
+    ...batch.rows.map((row) => ({ store: "raw", row })),
+    ...batch.rejects.map((row) => ({ store: "rejected", row })),
+  ];
+  const array = position === "recordNumber";
+  if (
+    array &&
+    records.some(({ row }) => !Number.isSafeInteger(row.recordNumber) || row.recordNumber < 1)
+  ) {
+    throw issue("invalid_array_position", "无法识别数组记录编号，已停止导入。");
+  }
+  const pending = records
+    .filter(({ row }) => row[position] > checkpoint)
+    .sort((first, second) => first.row[position] - second.row[position]);
+  if (array && pending.some(({ row }, index) => row.recordNumber !== checkpoint + index + 1)) {
+    throw issue("invalid_array_position", "数组记录编号不连续，已停止导入。");
+  }
+  return pending;
 }
 
 function withImport(project, imported, patch) {
@@ -419,31 +442,39 @@ export function createTrainingEngine({ database } = {}) {
       const db = await getDb();
       let project = await load(projectId);
       if (!file || typeof file.stream !== "function" || typeof file.name !== "string") {
-        throw issue("invalid_file", "请选择要导入的 CSV 或 JSONL 文件。");
+        throw issue("invalid_file", "请选择要导入的 CSV、JSONL 或 JSON 数组文件。");
       }
 
       const format = getTrainingFormat(file);
+      const array = format === "json";
       const digest = await fingerprint(file, signal, progress);
       checkAbort(signal);
       const previous = project.imports.find(
-        (source) => source.digest === digest && (source.format ?? format) === format,
+        (source) =>
+          source.digest === digest &&
+          (source.format === format || (!array && source.format == null)),
       );
       if (previous?.status === "complete") {
         const { digest: _digest, ...summary } = previous;
         return { project: publicProject(project), import: summary, alreadyImported: true };
       }
-      let imported = { ...(previous ?? nextImport({ file, digest, format })), status: "importing" };
+      const {
+        error: _error,
+        errorCode: _code,
+        finishedAt: _finishedAt,
+        ...checkpoint
+      } = previous ?? nextImport({ file, digest, format });
+      let imported = { ...checkpoint, format, status: "importing" };
       project = withImport(project, imported);
       await storeProject(project);
       try {
         for await (const batch of readTrainingFile(file, { signal })) {
           checkAbort(signal);
-          const records = [
-            ...batch.rows.map((row) => ({ store: "raw", row })),
-            ...batch.rejects.map((row) => ({ store: "rejected", row })),
-          ]
-            .filter(({ row }) => row.line > imported.lastLine)
-            .sort((a, b) => a.row.line - b.row.line);
+          const records = uncommittedRecords(
+            batch,
+            array ? "recordNumber" : "line",
+            (array ? imported.lastRecordNumber : imported.lastLine) ?? 0,
+          );
           const columns = [...new Set([...project.columns, ...batch.columns])].slice(0, 200);
           const mapping = project.recipeVersion
             ? project.mapping
@@ -458,9 +489,11 @@ export function createTrainingEngine({ database } = {}) {
           let ordinal = project.nextOrdinal;
           const accepted = records.filter(({ store }) => store === "raw").length;
           const rejected = records.length - accepted;
+          const last = records.at(-1).row;
           const next = {
             ...imported,
-            lastLine: records.at(-1).row.line,
+            lastLine: last.line,
+            ...(array ? { lastRecordNumber: last.recordNumber } : {}),
             processed: imported.processed + records.length,
             accepted: imported.accepted + accepted,
             rejected: imported.rejected + rejected,
@@ -508,6 +541,7 @@ export function createTrainingEngine({ database } = {}) {
           ...imported,
           status: signal?.aborted ? "paused" : "failed",
           error: error.message,
+          errorCode: error.code,
         };
         await storeProject(withImport(project, imported)).catch(() => {});
         throw error;

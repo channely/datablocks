@@ -186,7 +186,7 @@ function Welcome({ create, demo, onImport, busy }) {
         <div>
           <Database size={20} />
           <strong>按批处理</strong>
-          <span>导入 CSV 或 JSONL，逐批预览和清洗。</span>
+          <span>导入 CSV、JSONL 或 JSON 数组，逐批预览和清洗。</span>
         </div>
         <div>
           <ScanText size={20} />
@@ -322,6 +322,9 @@ function Workspace() {
           })
           .catch(() => {});
       }
+    }).catch(async (failure) => {
+      await refresh(projectId).catch(() => {});
+      throw failure;
     });
     if (!marked) performance.mark("training:import:preview");
     performance.mark("training:import:done");

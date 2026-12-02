@@ -9,6 +9,11 @@ const CR = 13;
 const LF = 10;
 const COMMA = 44;
 const QUOTE = 34;
+const BACKSLASH = 92;
+const OPEN_ARRAY = 91;
+const CLOSE_ARRAY = 93;
+const OPEN_OBJECT = 123;
+const CLOSE_OBJECT = 125;
 
 function importError(code, message) {
   return Object.assign(new Error(message), { code });
@@ -18,11 +23,13 @@ export function getTrainingFormat(file) {
   const name = file.name?.toLowerCase() ?? "";
   if (name.endsWith(".csv")) return "csv";
   if (/\.(?:jsonl|ndjson)$/.test(name)) return "jsonl";
+  if (name.endsWith(".json")) return "json";
   if (file.type === "text/csv") return "csv";
   if (["application/jsonl", "application/ndjson", "application/x-ndjson"].includes(file.type)) {
     return "jsonl";
   }
-  throw importError("unsupported_file", "请选择 UTF-8 CSV 或 JSONL 文件。");
+  if (file.type === "application/json" && !name.includes(".")) return "json";
+  throw importError("unsupported_file", "请选择 UTF-8 CSV、JSONL 或 JSON 数组文件。");
 }
 
 function appendRecordPart(record, chunk, from, to) {
@@ -66,14 +73,17 @@ function endsCsvRecord(byte, newline, state) {
   return newline;
 }
 
-async function* frameRecords(file, format, signal) {
+async function utf8Reader(file, signal) {
+  signal?.throwIfAborted();
   const prefix = new Uint8Array(await file.slice(0, 3).arrayBuffer());
   const bom = prefix[0] === 239 && prefix[1] === 187 && prefix[2] === 191;
-  const reader = file
-    .slice(bom ? 3 : 0)
-    .stream()
-    .getReader();
-  let position = bom ? 3 : 0;
+  const offset = bom ? 3 : 0;
+  return { reader: file.slice(offset).stream().getReader(), offset };
+}
+
+async function* frameRecords(file, format, signal) {
+  const { reader, offset } = await utf8Reader(file, signal);
+  let position = offset;
   let line = 1;
   let record = { parts: [], size: 0, line };
   let previousCR = false;
@@ -124,6 +134,138 @@ async function* frameRecords(file, format, signal) {
   }
 }
 
+function arrayError(line, description) {
+  return importError("invalid_json_array", `JSON 数组在第 ${line} 行遇到问题。${description}`);
+}
+
+const jsonSpace = (byte) => byte === 32 || byte === 9 || byte === CR || byte === LF;
+
+async function* frameArrayRecords(file, signal) {
+  const { reader, offset } = await utf8Reader(file, signal);
+  let position = offset;
+  let line = 1;
+  let previousCR = false;
+  let recordNumber = 0;
+  let state = "root";
+  let record;
+  let primitive;
+  let quoted;
+  let escaped;
+  let depth;
+  // Track matching bracket types for all items within the byte limit. For
+  // larger items, only track excess depth while scanning to their separator.
+  const closers = new Uint8Array(Math.min(MAX_RECORD_BYTES, file.size));
+
+  try {
+    for (;;) {
+      signal?.throwIfAborted();
+      const { value: chunk, done } = await reader.read();
+      if (done) break;
+      let start = state === "item" ? 0 : -1;
+      for (let index = 0; index < chunk.length; index += 1) {
+        const byte = chunk[index];
+        const currentLine = line;
+        if (byte === CR || (byte === LF && !previousCR)) line += 1;
+        previousCR = byte === CR;
+
+        if (state === "root") {
+          if (jsonSpace(byte)) continue;
+          if (byte !== OPEN_ARRAY) {
+            throw arrayError(currentLine, "顶层须为 [...]。单独的对象可改用 JSONL。");
+          }
+          state = "first";
+          continue;
+        }
+        if (state === "closed") {
+          if (jsonSpace(byte)) continue;
+          throw arrayError(currentLine, "结束括号后仍有内容，请保留一个顶层数组。");
+        }
+        if (state === "first" || state === "value") {
+          if (jsonSpace(byte)) continue;
+          if (byte === CLOSE_ARRAY && state === "first") {
+            state = "closed";
+            continue;
+          }
+          if (byte === CLOSE_ARRAY || byte === COMMA || byte === CLOSE_OBJECT) {
+            throw arrayError(currentLine, "缺少数组元素，请检查多余的逗号或括号。");
+          }
+          state = "item";
+          record = { parts: [], size: 0, line: currentLine };
+          start = index;
+          depth = byte === OPEN_OBJECT || byte === OPEN_ARRAY ? 1 : 0;
+          if (depth) closers[0] = byte === OPEN_ARRAY ? CLOSE_ARRAY : CLOSE_OBJECT;
+          quoted = byte === QUOTE;
+          escaped = false;
+          primitive = !depth && !quoted;
+          continue;
+        }
+
+        if (state === "item" && primitive) {
+          if (!jsonSpace(byte) && byte !== COMMA && byte !== CLOSE_ARRAY) {
+            if (
+              byte === OPEN_ARRAY ||
+              byte === OPEN_OBJECT ||
+              byte === CLOSE_OBJECT ||
+              byte === QUOTE
+            ) {
+              throw arrayError(currentLine, "元素之间须用逗号分隔，请检查相邻值。");
+            }
+            continue;
+          }
+          appendRecordPart(record, chunk, start, index);
+          start = -1;
+          state = "delimiter";
+        }
+        if (state === "delimiter") {
+          if (jsonSpace(byte)) continue;
+          if (byte !== COMMA && byte !== CLOSE_ARRAY) {
+            throw arrayError(currentLine, "元素后需要逗号或数组结束括号。");
+          }
+          recordNumber += 1;
+          state = byte === COMMA ? "value" : "closed";
+          yield { ...record, recordNumber, bytesRead: position + index + 1 };
+          record = undefined;
+          continue;
+        }
+
+        if (quoted) {
+          if (escaped) escaped = false;
+          else if (byte === BACKSLASH) escaped = true;
+          else if (byte === QUOTE) quoted = false;
+        } else if (byte === QUOTE) {
+          quoted = true;
+        } else if (byte === OPEN_ARRAY || byte === OPEN_OBJECT) {
+          if (depth < closers.length) {
+            closers[depth] = byte === OPEN_ARRAY ? CLOSE_ARRAY : CLOSE_OBJECT;
+          }
+          depth += 1;
+        } else if (byte === CLOSE_ARRAY || byte === CLOSE_OBJECT) {
+          if (depth <= closers.length && byte !== closers[depth - 1]) {
+            throw arrayError(currentLine, "记录中的括号不匹配，请修复后重新导入。");
+          }
+          depth -= 1;
+        }
+        if (depth === 0 && !quoted) {
+          appendRecordPart(record, chunk, start, index + 1);
+          start = -1;
+          state = "delimiter";
+        }
+      }
+      if (start >= 0) appendRecordPart(record, chunk, start, chunk.length);
+      position += chunk.length;
+    }
+
+    if (state !== "closed") {
+      const description =
+        state === "root" ? "文件须包含一个顶层数组 [...]。" : "数组未完整关闭，请检查括号或引号。";
+      throw arrayError(line, description);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
 function parseCsvRecord(text) {
   // Papa strips a leading BOM for whole files. Preserve literal BOM characters in later records.
   const literalBom = text.startsWith("\uFEFF");
@@ -157,15 +299,20 @@ function parseCsvValue(text, columns) {
   return Object.fromEntries(columns.map((column, index) => [column, cells[index]]));
 }
 
-function parseJsonValue(text, columns) {
+function parseJsonValue(text, columns, format) {
+  const array = format === "json";
   let value;
   try {
     value = JSON.parse(text);
   } catch {
-    throw importError("invalid_jsonl", "JSONL 记录不是有效的 JSON。");
+    throw array
+      ? importError("invalid_json_array_item", "JSON 数组中的记录不是有效的 JSON。")
+      : importError("invalid_jsonl", "JSONL 记录不是有效的 JSON。");
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw importError("invalid_jsonl_object", "JSONL 中每条记录必须是一个对象。");
+    throw array
+      ? importError("invalid_json_array_object", "JSON 数组中的每条记录必须是一个对象。")
+      : importError("invalid_jsonl_object", "JSONL 中每条记录必须是一个对象。");
   }
 
   for (const key of Object.keys(value)) {
@@ -186,7 +333,7 @@ function decodeRecord(decoder, record) {
   }
 }
 
-/** Streams UTF-8 CSV and JSONL into bounded, independently committable batches. */
+/** Streams UTF-8 CSV, JSONL, and JSON arrays into independently committable batches. */
 export async function* readTrainingFile(file, { signal } = {}) {
   const format = getTrainingFormat(file);
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -197,43 +344,73 @@ export async function* readTrainingFile(file, { signal } = {}) {
   let rejects = [];
   let processed = 0;
   let batchBytes = 0;
+  let bytesRead = 0;
+  const frames =
+    format === "json" ? frameArrayRecords(file, signal) : frameRecords(file, format, signal);
 
-  for await (const record of frameRecords(file, format, signal)) {
-    if (record.size === 0) continue;
-    let text;
-    try {
-      text = decodeRecord(decoder, record);
-      if (format === "csv" && !csvColumns) {
-        csvColumns = readHeader(parseCsvRecord(text));
-        continue;
+  try {
+    for await (const record of frames) {
+      signal?.throwIfAborted();
+      if (record.size === 0) continue;
+      const sizeInBatch = Math.min(record.size, MAX_RECORD_BYTES);
+      if (batchBytes && batchBytes + sizeInBatch > MAX_BATCH_BYTES) {
+        yield { rows, rejects, columns: columns(), processed, bytesRead };
+        rows = [];
+        rejects = [];
+        batchBytes = 0;
       }
-      if (format === "jsonl" && !text.trim()) continue;
-
-      rows.push({
+      const identity = {
         line: record.line,
-        original:
-          format === "csv" ? parseCsvValue(text, csvColumns) : parseJsonValue(text, jsonColumns),
-      });
-    } catch (error) {
-      if (format === "csv" && !csvColumns) throw error;
-      if (!error.code) throw error;
-      rejects.push({ line: record.line, reason: error.message, sample: text?.slice(0, 160) ?? "" });
-    }
+        ...(record.recordNumber === undefined ? {} : { recordNumber: record.recordNumber }),
+      };
+      let text;
+      try {
+        text = decodeRecord(decoder, record);
+        if (format === "csv" && !csvColumns) {
+          csvColumns = readHeader(parseCsvRecord(text));
+          continue;
+        }
+        if (format === "jsonl" && !text.trim()) continue;
 
-    batchBytes += Math.min(record.size, MAX_RECORD_BYTES);
-    processed += 1;
-    if (rows.length + rejects.length >= MAX_BATCH_ROWS || batchBytes >= MAX_BATCH_BYTES) {
-      yield { rows, rejects, columns: columns(), processed, bytesRead: record.bytesRead };
-      rows = [];
-      rejects = [];
-      batchBytes = 0;
+        rows.push({
+          ...identity,
+          original:
+            format === "csv"
+              ? parseCsvValue(text, csvColumns)
+              : parseJsonValue(text, jsonColumns, format),
+        });
+      } catch (error) {
+        if (format === "csv" && !csvColumns) throw error;
+        if (!error.code) throw error;
+        rejects.push({ ...identity, reason: error.message, sample: text?.slice(0, 160) ?? "" });
+      }
+
+      batchBytes += sizeInBatch;
+      bytesRead = record.bytesRead;
+      processed += 1;
+      if (rows.length + rejects.length >= MAX_BATCH_ROWS || batchBytes >= MAX_BATCH_BYTES) {
+        yield { rows, rejects, columns: columns(), processed, bytesRead };
+        rows = [];
+        rejects = [];
+        batchBytes = 0;
+      }
     }
+  } catch (error) {
+    if (error.code === "invalid_json_array" && (rows.length || rejects.length)) {
+      yield { rows, rejects, columns: columns(), processed, bytesRead };
+    }
+    throw error;
   }
 
   if (format === "csv" && !csvColumns) {
     throw importError("missing_csv_header", "CSV 文件缺少表头。");
   }
-  if (rows.length || rejects.length || (csvColumns && !processed)) {
+  if (
+    rows.length ||
+    rejects.length ||
+    (csvColumns && !processed) ||
+    (format === "json" && !processed)
+  ) {
     yield { rows, rejects, columns: columns(), processed, bytesRead: file.size };
   }
 }

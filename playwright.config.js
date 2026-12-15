@@ -9,7 +9,8 @@
  */
 import { defineConfig, devices } from "@playwright/test";
 
-const PORT = 4173;
+const sites = Boolean(process.env.DATABLOCKS_E2E_SITES);
+const PORT = sites ? 4174 : 4173;
 const CI = Boolean(process.env.CI);
 const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXEC_PATH;
 const chromium = {
@@ -36,7 +37,7 @@ export default defineConfig({
   projects: [
     {
       name: "chromium",
-      testIgnore: /perf\.spec\.js/,
+      testIgnore: sites ? /perf\.spec\.js/ : /(?:perf|sites)\.spec\.js/,
       use: chromium,
     },
     {
@@ -47,9 +48,11 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: `npm run build && npx vite preview --port ${PORT} --strictPort`,
+    command: sites
+      ? `npm run build:sites && npx vite preview --base / --outDir dist/sites --port ${PORT} --strictPort`
+      : `npm run build && npx vite preview --port ${PORT} --strictPort`,
     url: `http://localhost:${PORT}/datablocks/`,
-    reuseExistingServer: !CI,
+    reuseExistingServer: !CI && !sites,
     timeout: 180_000,
   },
 });

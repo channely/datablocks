@@ -6,6 +6,7 @@ import { memo, useEffect } from "react";
 import { Input } from "@/components/ui/input";
 import { Console, Decode, Hook, Unhook } from "console-feed";
 import useStore from "../store";
+import { isSite } from "../lib/blockPolicy";
 import execution from "../lib/execution";
 import dataStore from "../lib/dataStore";
 import { getPerfSnapshot } from "../lib/perf";
@@ -48,7 +49,11 @@ const HELP_LOGS = [
   },
   {
     method: "log",
-    data: ["Hint: You can see the console.log outputs of your Javascript blocks here."],
+    data: [
+      isSite
+        ? "Local canvas · Scripts and remote data blocks are disabled. Use Misc → Training to pass a table to the workbench."
+        : "Hint: You can see the console.log outputs of your Javascript blocks here.",
+    ],
   },
 ];
 

@@ -59,6 +59,13 @@ test.describe("blocks", () => {
     const filter = page.getByTestId("node-filter");
     await expect(filter).not.toContainText("connect dataset");
 
+    // The edge moves when the async example has propagated and the filter
+    // expands. Wait for its actual output before hit-testing the curve.
+    await expect(filter).toContainText("20 rows | 4 columns");
+    for (const target of await page.getByTestId("edge-path").all()) {
+      await expect(target).toHaveCSS("stroke-dasharray", "none");
+    }
+
     // Example Data -> Filter; its midpoint sits under a text block, so use the keyboard.
     await app.selectEdge("ZtsTOle9iU5ou3GrYrOhe");
     await page.keyboard.press("Backspace");

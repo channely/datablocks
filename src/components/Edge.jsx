@@ -40,7 +40,9 @@ const Edge = ({
         d={edgePath}
         markerEnd={markerEnd}
       />
+      {/* Keep the click target continuous even while the visible line is dashed. */}
       <path
+        className="react-flow__edge-interaction"
         strokeWidth={16}
         fill="none"
         strokeOpacity={0}

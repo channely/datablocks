@@ -9,6 +9,7 @@
  * against a malicious flow author. Dependencies are loaded from a configurable CDN; keep names
  * pinned (versioned) so builds are reproducible.
  */
+
 const IFRAME_ID = "use-execution-iframe";
 const DEPENDENCY_ATTR = "data-dependency";
 
@@ -90,5 +91,14 @@ class ExecutionEngine {
   }
 }
 
-const execution = new ExecutionEngine();
+const execution =
+  import.meta.env.MODE === "sites"
+    ? Object.freeze({
+        iFrame: null,
+        updateDependencies() {},
+        execute() {
+          throw new Error("Javascript is unavailable on the private Site.");
+        },
+      })
+    : new ExecutionEngine();
 export default execution;

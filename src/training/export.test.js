@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
 import { buildManifest } from "./export";
 
 const project = {
@@ -22,6 +23,41 @@ const split = {
 };
 
 describe("buildManifest", () => {
+  it("identifies the executed pipeline and rubric without exporting private rules", () => {
+    const rubric = "内部标准 · 禁止向客户展示";
+    const quality = { minPass: 1, limit: 5, seed: 42, stratify: "source" };
+    const summary = {
+      id: "pipeline-1",
+      version: 2,
+      fingerprint: "e".repeat(64),
+      steps: ["source", "mapping", "replace", "filter", "dedupe", "review", "quality", "export"],
+      quality,
+    };
+    const operations = [
+      { type: "replace", find: "内部工单号", replace: "[案例]" },
+      { type: "filter", match: "includes", text: "内部分类" },
+    ];
+    const manifest = buildManifest(
+      {
+        project: {
+          ...project,
+          rubric,
+          pipelineRun: { ...summary, name: "内部流程", quality: { ...quality, note: "内部备注" } },
+          recipe: { trim: true, operations },
+        },
+        split,
+        quality: { pass: 2, deliveryPass: 1 },
+      },
+      [],
+    );
+    expect(manifest.pipeline).toEqual(summary);
+    expect(manifest.project.recipe).toEqual({ trim: true });
+    expect(manifest.project.rubricSha256).toBe(createHash("sha256").update(rubric).digest("hex"));
+    expect(manifest.quality).toMatchObject({ pass: 2, deliveryPass: 1 });
+    expect(JSON.stringify(manifest)).not.toContain("内部");
+    expect(buildManifest({ project, split }, []).pipeline).toBeUndefined();
+  });
+
   it("reports exclusions and joins import statistics to source strata without including filenames", () => {
     const filename = "private-source.csv";
     const imports = [

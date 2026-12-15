@@ -1,14 +1,14 @@
 import { createRoot } from "react-dom/client";
 import { useEffect, useRef, useState } from "react";
 import {
-  ArrowRight,
+  Network,
+  ChevronDown,
+  X,
   ChartNoAxesColumn,
-  ChevronRight,
   Database,
   Download,
   FlaskConical,
   FolderOpen,
-  GitBranch,
   Layers3,
   LockKeyhole,
   Plus,
@@ -16,10 +16,16 @@ import {
   Sparkles,
 } from "lucide-react";
 import { DEMO_CSV } from "./domain";
-import { FileInput, Preparation, Review, Quality } from "./WorkspacePanels";
+import { Preparation, Review, Quality } from "./WorkspacePanels";
 import AiPanel from "./AiPanel";
 import ExportPanel from "./ExportPanel";
 import "./training.css";
+import Pipeline from "./Pipeline";
+import Dashboard from "./Dashboard";
+import { takeCanvasTransfer } from "./transfer";
+import { compile, newId, templateNames as templateLabels } from "./pipeline";
+import { saveDraft } from "./pipelineStorage";
+import "./pipeline.css";
 
 const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
 const pending = new Map();
@@ -53,13 +59,8 @@ function request(action, payload = {}, onProgress) {
 }
 
 const call = (action, payload) => request(action, payload).result;
-const templateLabels = {
-  sft: "文本 SFT 对话",
-  classification: "单标签文本分类",
-  preference: "DPO 偏好对",
-};
-
 const stages = [
+  { id: "pipeline", label: "管线编排", icon: Network },
   {
     id: "prep",
     label: "导入与清洗",
@@ -90,6 +91,7 @@ const stages = [
     icon: Download,
     summary: "按来源切分已审核的记录，导出训练文件与质量清单。",
   },
+  { id: "dashboard", label: "质量看板", icon: ChartNoAxesColumn },
 ];
 
 function progressText(job) {
@@ -112,18 +114,17 @@ function StageNav({ active, project, navigate }) {
     project?.template === "preference" ? stages.filter(({ id }) => id !== "ai") : stages;
   return (
     <nav className="tw-navigation" aria-label="工作流程">
-      {visibleStages.map(({ id, label, icon: Icon }, index) => (
+      {visibleStages.map(({ id, label, icon: Icon }) => (
         <button
           key={id}
-          className={active === id && project ? "tw-nav-active" : ""}
-          aria-current={active === id && project ? "step" : undefined}
-          disabled={!project}
+          className={active === id ? "tw-nav-active" : ""}
+          aria-current={active === id ? "step" : undefined}
+          disabled={!project && id !== "pipeline" && id !== "dashboard"}
           data-testid={id === "prep" ? "training-prep" : "training-" + id}
           onClick={() => navigate(id)}
         >
           <Icon size={18} aria-hidden="true" />
           <span>{label}</span>
-          <small>{String(index + 1).padStart(2, "0")}</small>
         </button>
       ))}
     </nav>
@@ -178,61 +179,56 @@ function CreateForm({ onCreate, disabled }) {
   );
 }
 
-function Welcome({ create, demo, onImport, busy }) {
+function ProjectDialog({ file, create, busy, accept, onClose }) {
+  const ref = useRef(null);
+  const [template, setTemplate] = useState("sft");
+  useEffect(() => {
+    ref.current.showModal();
+  }, []);
   return (
-    <div className="tw-welcome">
-      <div className="tw-welcome-hero">
-        <div className="tw-hero-icon">
-          <Layers3 size={34} strokeWidth={1.35} />
-        </div>
-        <h1>训练数据工作台</h1>
-        <p>从原始文本到经审核的训练集。导入、清洗、标注、抽检和交付都在同一个项目中完成。</p>
-        <button
-          type="button"
-          className="tw-button tw-primary"
-          data-testid="training-demo"
-          disabled={busy}
-          onClick={demo}
-        >
-          加载客服问答演示 <ArrowRight size={16} />
+    <dialog ref={ref} className="pipe-dialog" onCancel={onClose}>
+      <div className="pipe-section-title">
+        <h2>{file ? "接收画布数据" : "创建项目"}</h2>
+        <button onClick={onClose} aria-label="关闭">
+          <X size={18} />
         </button>
       </div>
-      <section className="tw-panel">
-        <div className="tw-panel-title">
-          <FolderOpen size={20} />
-          <h2>创建项目</h2>
-        </div>
+      {file ? (
+        <>
+          <p>
+            {file.name} · {Math.ceil(file.size / 1024)} KiB
+          </p>
+          <label className="tw-field">
+            数据模板
+            <select value={template} onChange={(e) => setTemplate(e.target.value)}>
+              {Object.entries(templateLabels).map(([id, label]) => (
+                <option key={id} value={id}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            className="tw-button tw-primary"
+            data-testid="training-transfer-accept"
+            disabled={busy}
+            onClick={() => accept(file, template)}
+          >
+            确认导入为新项目
+          </button>
+        </>
+      ) : (
         <CreateForm onCreate={create} disabled={busy} />
-        <div className="tw-welcome-import">
-          <span>从文件创建 SFT 项目</span>
-          <FileInput onImport={onImport} disabled={busy} />
-        </div>
-      </section>
-      <div className="tw-welcome-steps">
-        <div>
-          <Database size={20} />
-          <strong>按批处理</strong>
-          <span>导入 CSV、JSONL、JSON 数组或 gzip 压缩的 JSONL，逐批预览和清洗。</span>
-        </div>
-        <div>
-          <ScanText size={20} />
-          <strong>逐条验收</strong>
-          <span>对照原文和建议，处理缺项与冲突。</span>
-        </div>
-        <div>
-          <GitBranch size={20} />
-          <strong>可复现交付</strong>
-          <span>按来源切分，并生成带校验值的质量清单。</span>
-        </div>
-      </div>
-    </div>
+      )}
+    </dialog>
   );
 }
-
 function Workspace() {
   const [projects, setProjects] = useState([]);
   const [project, setProject] = useState(null);
-  const [stage, setStage] = useState("prep");
+  const [stage, setStage] = useState("pipeline");
+  const [transfer, setTransfer] = useState(null);
+  const [menu, setMenu] = useState(false);
   const [creating, setCreating] = useState(false);
   const [job, setJob] = useState(null);
   const [error, setError] = useState("");
@@ -246,6 +242,13 @@ function Workspace() {
   useEffect(() => {
     let alive = true;
     const controller = new AbortController();
+    takeCanvasTransfer()
+      .then((file) => {
+        if (alive && file) setTransfer(file);
+      })
+      .catch((e) => {
+        if (alive) setError(e.message);
+      });
     call("listProjects")
       .then(async (all) => {
         if (!alive) return;
@@ -258,6 +261,9 @@ function Workspace() {
           if (alive && !activeProjectRef.current) {
             activeProjectRef.current = existing.id;
             setProject(existing);
+            setStage(
+              localStorage.getItem("datablocks-last-stage") === "pipeline" ? "pipeline" : "prep",
+            );
           }
         }
       })
@@ -294,6 +300,7 @@ function Workspace() {
     localStorage.setItem("datablocks-training-active", item.id);
     setProject(item);
     setStage("prep");
+    localStorage.setItem("datablocks-last-stage", "prep");
     setCreating(false);
   }
 
@@ -369,41 +376,66 @@ function Workspace() {
     });
   }
 
-  function importNewProject(file) {
+  function importNewProject(file, template = "sft", graph) {
     return execute("导入文件", async () => {
       const item = await call("createProject", {
         name:
           file.name.replace(/\.(?:(?:jsonl|ndjson|json)\.gz|[^.]+)$/iu, "").slice(0, 80) ||
           "训练数据",
-        template: "sft",
+        template,
       });
+      if (graph) saveDraft(item, { ...graph, title: item.name, id: newId(), version: 0 }, null);
       choose(item);
+      if (graph) navigate("pipeline");
+      setTransfer(null);
       await ingest(item.id, file);
       setNotice("已记录导入结果，可以核对字段并应用清洗规则。");
     });
   }
 
-  function demo() {
-    return execute("准备演示数据", async () => {
-      const item = await call("createProject", { name: "客服问答 · 演示", template: "sft" });
-      choose(item);
-      await ingest(item.id, new File([DEMO_CSV], "客服问答-演示.csv", { type: "text/csv" }));
-      const imported = await call("getProject", { projectId: item.id });
-      await runJob(
-        "applyRecipe",
-        { projectId: item.id, mapping: imported.mapping, recipe: imported.recipe },
-        "应用演示规则",
-      );
-      performance.mark("training:recipe:done");
-      await refresh(item.id);
-      setNotice("演示已准备好。查看重复、冲突和待补全样本，然后进入标注审核。");
+  function runPipeline(graph) {
+    return execute("运行管线", async () => {
+      let active = project;
+      if (!active) {
+        active = await call("createProject", { name: graph.title, template: graph.template });
+        saveDraft(active, graph, null);
+        choose(active);
+        navigate("pipeline");
+        await ingest(active.id, new File([DEMO_CSV], "客服问答-演示.csv", { type: "text/csv" }));
+        active = await call("getProject", { projectId: active.id });
+      }
+      const { recipe, mapping, pipelineRun } = compile(graph, active);
+      try {
+        const output = await runJob(
+          "applyRecipe",
+          { projectId: active.id, expectedSnapshot: active.snapshot, mapping, recipe, pipelineRun },
+          "运行管线",
+        );
+        setNotice(
+          "预处理完成 · " +
+            output.rawCount.toLocaleString() +
+            " 条输入 · " +
+            output.counts.duplicate +
+            " 条重复 · " +
+            output.counts.conflict +
+            " 条冲突。" +
+            (pipelineRun.ai && gateway?.available ? "请核对 AI 发送范围。" : "可进入人工审核。"),
+        );
+        return output;
+      } finally {
+        await refresh(active.id);
+      }
     });
   }
 
   function apply(mapping, recipe) {
     const projectId = activeProjectRef.current;
     return execute("运行清洗", async () => {
-      const result = await runJob("applyRecipe", { projectId, mapping, recipe }, "运行清洗");
+      const result = await runJob(
+        "applyRecipe",
+        { projectId, mapping, recipe, expectedSnapshot: project.snapshot },
+        "运行清洗",
+      );
       performance.mark("training:recipe:done");
       await refresh(projectId);
       setNotice("清洗结果已保存。");
@@ -412,7 +444,9 @@ function Workspace() {
   }
 
   function navigate(id) {
+    localStorage.setItem("datablocks-last-stage", id);
     setStage(id);
+    setMenu(false);
     setError("");
     setNotice("");
   }
@@ -421,190 +455,249 @@ function Workspace() {
   const templateName = templateLabels[project?.template];
   const preference = project?.template === "preference";
   return (
-    <div className="tw-app">
-      <aside className="tw-sidebar">
+    <div className={"studio" + (stage === "pipeline" ? " studio-pipeline" : "")}>
+      <header className="studio-header">
         <button
-          className="tw-brand"
-          aria-label="DataBlocks 项目首页"
-          disabled={Boolean(job)}
-          onClick={() => {
-            activeProjectRef.current = null;
-            localStorage.removeItem("datablocks-training-active");
-            setProject(null);
-            navigate("prep");
-          }}
+          className="studio-brand"
+          onClick={() => navigate("pipeline")}
+          aria-label="DataBlocks 训练数据工作台"
         >
-          <span className="tw-logo">
-            <Layers3 size={23} strokeWidth={2} />
+          <span className="studio-mark">
+            <Layers3 size={22} strokeWidth={2.2} />
           </span>
-          <span>
-            <strong>DataBlocks</strong>
-            <small>训练数据工作台</small>
-          </span>
+          <span>DataBlocks</span>
         </button>
-        <div className="tw-side-section">
-          <div className="tw-side-label">
-            <span>工作流程</span>
-          </div>
-          <StageNav active={stage} project={project} navigate={navigate} />
-        </div>
-        <div className="tw-side-section tw-projects">
-          <div className="tw-side-label">
-            本地项目{" "}
-            <button
-              aria-label="新建项目"
-              className="tw-side-add"
-              disabled={Boolean(job)}
-              onClick={() => setCreating(!creating)}
-            >
-              <Plus size={18} />
-            </button>
-          </div>
-          {projects.length === 0 && <p>暂无已保存项目</p>}
-          {projects.map((item) => (
-            <button
-              key={item.id}
-              className={project?.id === item.id ? "tw-project-active" : ""}
-              disabled={Boolean(job)}
-              onClick={() => open(item)}
-            >
-              <FolderOpen size={16} />
-              <span>{item.name}</span>
-            </button>
-          ))}
-        </div>
-        <div className="tw-sidebar-foot">
-          <LockKeyhole size={15} /> 本地浏览器存储
-        </div>
-      </aside>
-      <div className="tw-body">
-        <header className="tw-topbar">
-          <div className="tw-breadcrumb">
-            <ChartNoAxesColumn size={17} /> <span>工作台</span>
-            {project && (
-              <>
-                <ChevronRight size={14} />
-                <span>{project.name}</span>
-              </>
-            )}
-          </div>
+        <h1 className="studio-sr">训练数据工作台</h1>
+        <StageNav active={stage} project={project} navigate={navigate} />
+        <div className="studio-account">
           <span className="tw-provider">
-            <span className={gateway?.available ? "tw-online" : ""} />{" "}
-            {gateway?.available ? "百炼网关可用" : "本地工作模式"}
+            <span className={gateway?.available ? "tw-online" : ""} />
+            {gateway?.available ? "百炼已连接" : "本地模式"}
           </span>
-        </header>
-        <main className="tw-main">
-          {error && (
-            <div className="tw-alert tw-error" role="alert">
-              {error}
-              <button type="button" aria-label="关闭错误" onClick={() => setError("")}>
-                ×
-              </button>
-            </div>
-          )}
-          {notice && (
-            <div className="tw-alert" role="status">
-              {notice}
-              <button type="button" aria-label="关闭提示" onClick={() => setNotice("")}>
-                ×
-              </button>
-            </div>
-          )}
-          {job && (
-            <div className="tw-alert" role="status">
-              <span>
-                {job.label}
-                {progressText(job)}
-              </span>
-              {job.id && (
-                <button
-                  className="tw-button"
-                  type="button"
-                  onClick={() =>
-                    call("cancel", { jobId: job.id }).catch((failure) => setError(failure.message))
-                  }
-                >
-                  取消
-                </button>
-              )}
-            </div>
-          )}
-          {creating && project && (
-            <section className="tw-panel">
-              <h2>新建项目</h2>
-              <CreateForm disabled={Boolean(job)} onCreate={create} />
-            </section>
-          )}
-          {!project ? (
-            <Welcome create={create} demo={demo} onImport={importNewProject} busy={Boolean(job)} />
-          ) : (
+          <button
+            data-testid="training-projects"
+            className="studio-project"
+            aria-expanded={menu}
+            disabled={Boolean(job)}
+            onClick={() => setMenu(!menu)}
+          >
+            <FolderOpen size={16} />
+            <span>{project?.name ?? "我的项目"}</span>
+            <ChevronDown size={14} />
+          </button>
+          {menu && (
             <>
-              <div className="tw-page-heading">
-                <div>
-                  <div className="tw-kicker">
-                    {templateName} <span>·</span> {project.name}
-                  </div>
-                  <h1>{stageData.label}</h1>
-                  <p>
-                    {preference && stage === "review"
-                      ? "比较两条回答、确认偏好方向，再审核通过。"
-                      : stageData.summary}
-                  </p>
-                </div>
-                <span className="tw-chip">配方 v{project.recipeVersion || 0}</span>
-              </div>
-              {stage === "prep" && (
-                <Preparation
-                  key={project.id}
-                  project={project}
-                  call={call}
-                  busy={Boolean(job)}
-                  onImport={importFile}
-                  onApply={apply}
-                  onReview={() => navigate("review")}
-                  importVersion={importVersion}
-                />
-              )}
-              {stage === "review" && (
-                <Review key={project.id} project={project} call={call} refresh={refresh} />
-              )}
-              {stage === "quality" && (
-                <Quality key={project.id} project={project} call={call} refresh={refresh} />
-              )}
-              {!preference && (
-                <div hidden={stage !== "ai"}>
-                  <AiPanel
-                    key={project.id}
-                    project={project}
-                    call={call}
-                    refresh={refresh}
-                    onReview={() => navigate("review")}
-                    gateway={gateway}
-                    active={stage === "ai"}
-                  />
-                </div>
-              )}
-              {stage === "export" && (
-                <ExportPanel
-                  key={project.id}
-                  project={project}
-                  call={call}
-                  refresh={refresh}
-                  holdoutFile={holdoutFiles.get(project.id) ?? null}
-                  onHoldoutChange={(file) => {
-                    setHoldoutFiles((files) => {
-                      const next = new Map(files);
-                      if (file) next.set(project.id, file);
-                      else next.delete(project.id);
-                      return next;
-                    });
+              <button
+                aria-label="收起项目列表"
+                className="studio-shade"
+                onClick={() => setMenu(false)}
+              />
+              <div className="studio-project-list">
+                <strong>本地项目</strong>
+                <button
+                  onClick={() => {
+                    setMenu(false);
+                    setCreating(true);
                   }}
-                />
-              )}
+                >
+                  <Plus size={16} />
+                  新建项目
+                </button>
+                {projects.map((item) => (
+                  <button
+                    className={item.id === project?.id ? "active" : ""}
+                    key={item.id}
+                    onClick={() => {
+                      setMenu(false);
+                      open(item);
+                    }}
+                  >
+                    <FolderOpen size={16} />
+                    {item.name}
+                  </button>
+                ))}
+                <button
+                  onClick={() => {
+                    setMenu(false);
+                    activeProjectRef.current = null;
+                    localStorage.removeItem("datablocks-training-active");
+                    setProject(null);
+                    navigate("pipeline");
+                  }}
+                >
+                  <Layers3 size={16} />
+                  示例管线
+                </button>
+                {import.meta.env.MODE !== "training" && (
+                  <button
+                    data-testid="open-canvas"
+                    onClick={() =>
+                      window.open(import.meta.env.BASE_URL, "_blank", "noopener,noreferrer")
+                    }
+                  >
+                    <Network size={16} /> 打开通用画布
+                  </button>
+                )}
+                <small>
+                  <LockKeyhole size={13} />
+                  仅保存在当前浏览器
+                </small>
+              </div>
             </>
           )}
-        </main>
-      </div>
+        </div>
+      </header>
+      {(creating || transfer) && (
+        <ProjectDialog
+          file={transfer}
+          create={create}
+          busy={Boolean(job)}
+          accept={importNewProject}
+          onClose={() => {
+            setCreating(false);
+            setTransfer(null);
+          }}
+        />
+      )}
+      <main className={stage === "pipeline" ? "studio-editor" : "tw-main"}>
+        {error && (
+          <div className="tw-alert tw-error" role="alert">
+            {error}
+            <button type="button" aria-label="关闭错误" onClick={() => setError("")}>
+              ×
+            </button>
+          </div>
+        )}
+        {notice && (
+          <div className="tw-alert" role="status">
+            {notice}
+            <button type="button" aria-label="关闭提示" onClick={() => setNotice("")}>
+              ×
+            </button>
+          </div>
+        )}
+        {job && (
+          <div className="tw-alert" role="status">
+            <span>
+              {job.label}
+              {progressText(job)}
+            </span>
+            {job.id && (
+              <button
+                className="tw-button"
+                type="button"
+                onClick={() =>
+                  call("cancel", { jobId: job.id }).catch((failure) => setError(failure.message))
+                }
+              >
+                取消
+              </button>
+            )}
+          </div>
+        )}
+        {stage === "pipeline" && (
+          <Pipeline
+            key={project?.id ?? "sample"}
+            project={project}
+            call={call}
+            navigate={navigate}
+            gateway={gateway}
+            busy={Boolean(job)}
+            createForm={
+              !creating && !transfer ? (
+                <CreateForm onCreate={create} disabled={Boolean(job)} />
+              ) : null
+            }
+            onRun={runPipeline}
+            onImport={project ? importFile : importNewProject}
+          />
+        )}
+        {stage === "dashboard" && (
+          <Dashboard
+            project={project}
+            projects={projects}
+            navigate={navigate}
+            call={call}
+            refresh={refresh}
+          />
+        )}
+        {project && stage !== "pipeline" && stage !== "dashboard" && (
+          <>
+            <div className="tw-page-heading">
+              <div>
+                <div className="tw-kicker">
+                  {templateName} <span>·</span> {project.name}
+                </div>
+                <h1>{stageData.label}</h1>
+                <p>
+                  {preference && stage === "review"
+                    ? "比较两条回答、确认偏好方向，再审核通过。"
+                    : stageData.summary}
+                </p>
+              </div>
+              <span className="tw-chip">配方 v{project.recipeVersion || 0}</span>
+            </div>
+            {stage === "prep" && (
+              <Preparation
+                key={project.id}
+                project={project}
+                call={call}
+                busy={Boolean(job)}
+                onImport={importFile}
+                onApply={apply}
+                onPipeline={() => navigate("pipeline")}
+                onReview={() => navigate("review")}
+                importVersion={importVersion}
+              />
+            )}
+            {stage === "review" && (
+              <Review key={project.id} project={project} call={call} refresh={refresh} />
+            )}
+            {stage === "quality" && (
+              <Quality
+                defaults={project.pipelineRun?.quality}
+                key={project.id}
+                project={project}
+                call={call}
+                refresh={refresh}
+              />
+            )}
+            {stage === "export" && (
+              <ExportPanel
+                defaults={project.pipelineRun?.split}
+                onQuality={() => navigate("quality")}
+                key={project.id}
+                project={project}
+                call={call}
+                refresh={refresh}
+                holdoutFile={holdoutFiles.get(project.id) ?? null}
+                onHoldoutChange={(file) => {
+                  setHoldoutFiles((files) => {
+                    const next = new Map(files);
+                    if (file) next.set(project.id, file);
+                    else next.delete(project.id);
+                    return next;
+                  });
+                }}
+              />
+            )}
+          </>
+        )}
+        {project && !preference && (
+          <div hidden={stage !== "ai"}>
+            <AiPanel
+              defaults={project.pipelineRun?.ai}
+              key={project.id}
+              project={project}
+              call={call}
+              refresh={refresh}
+              onReview={() => navigate("review")}
+              gateway={gateway}
+              active={stage === "ai"}
+            />
+          </div>
+        )}
+      </main>
     </div>
   );
 }

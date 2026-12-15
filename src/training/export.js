@@ -148,9 +148,35 @@ function summarizeQualitySample(sample, sources, allowedLabels) {
   };
 }
 
+function rubricDigest(rubric) {
+  if (!rubric) return undefined;
+  const hash = createSha256();
+  hash.update(encoder.encode(rubric));
+  return hash.digestHex();
+}
+
+function summarizePipeline({ id, version, fingerprint, steps, quality }) {
+  return {
+    id,
+    version,
+    fingerprint,
+    steps,
+    ...(quality && {
+      quality: {
+        minPass: quality.minPass,
+        limit: quality.limit,
+        seed: quality.seed,
+        stratify: quality.stratify,
+      },
+    }),
+  };
+}
+
 export function buildManifest(info, files) {
   const { project, quality, split, holdout } = info;
   const { groups, sources } = summarizeImports(project.imports ?? []);
+  // Text replacement and filter operands may contain the very data being masked.
+  const { operations: _operations, ...recipe } = project.recipe ?? {};
   const byStatus = {
     importRejected: project.rejectedCount ?? 0,
     pending: project.counts?.pending ?? 0,
@@ -172,10 +198,12 @@ export function buildManifest(info, files) {
       snapshot: project.snapshot,
       recipeVersion: project.recipeVersion,
       mapping: project.mapping,
-      recipe: project.recipe,
+      recipe,
       rubricVersion: project.rubricVersion,
+      rubricSha256: rubricDigest(project.rubric),
       allowedLabels: project.allowedLabels,
     },
+    ...(project.pipelineRun && { pipeline: summarizePipeline(project.pipelineRun) }),
     counts: {
       imported: project.rawCount,
       importRejected: project.rejectedCount,
@@ -205,6 +233,7 @@ export function buildManifest(info, files) {
     files,
     quality: {
       pass: quality?.pass ?? 0,
+      deliveryPass: quality?.deliveryPass,
       fail: quality?.fail ?? 0,
       reworked: quality?.reworked ?? 0,
       sample: summarizeQualitySample(quality?.sample, groups, project.allowedLabels ?? []),

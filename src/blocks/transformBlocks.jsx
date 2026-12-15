@@ -385,11 +385,9 @@ const SliceComponent = ({ id, data }) => {
         transient: true,
       });
     } else {
-      updateNodeData({
-        id,
-        data: { current: null, startIndex: 0, endIndex: "" },
-        transient: true,
-      });
+      // Saved edges mount one frame after their nodes. Clearing the slice
+      // bounds here would send the entire upstream dataset after a reload.
+      updateNodeData({ id, data: { current: null }, transient: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, input, valid, updateNodeData]);

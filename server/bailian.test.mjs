@@ -371,3 +371,81 @@ test("counts streamed bytes without needing a content length", async (t) => {
   });
   await expectError(response, 413, "payload_too_large");
 });
+
+test("pipeline generation only projects the instruction and shares the authenticated quota", async (t) => {
+  const instruction = "脱敏邮箱，抽检 8 条。";
+  const plan = {
+    operations: [
+      {
+        type: "mask",
+        redactEmail: true,
+        redactPhone: false,
+        redactIpv4: false,
+        redactCredentials: false,
+      },
+    ],
+    sampleSize: 8,
+  };
+  let sent;
+  const client = await runServer(t, {
+    env: { ...ENV, DATABLOCKS_AI_REQUESTS_PER_MINUTE: "1" },
+    fetchImpl(_url, options) {
+      sent = JSON.parse(options.body);
+      return Response.json({
+        choices: [{ finish_reason: "stop", message: { content: JSON.stringify(plan) } }],
+        usage: { prompt_tokens: 75, completion_tokens: 40 },
+      });
+    },
+  });
+  await expectError(
+    await client.post("/plan", { instruction }, { Authorization: "" }),
+    401,
+    "access_denied",
+  );
+  await expectError(
+    await client.post("/plan", { instruction: "x".repeat(1201) }),
+    400,
+    "invalid_input",
+  );
+  await expectError(
+    await client.post("/plan", { instruction, model: "other" }),
+    400,
+    "invalid_input",
+  );
+  assert.equal(sent, undefined);
+  const response = await client.post("/plan", { ...TASK, instruction, model: "qwen-flash" });
+  assert.equal(response.status, 200);
+  assert.deepEqual(JSON.parse(sent.messages[1].content), { instruction });
+  assert.equal(sent.model, "qwen-flash");
+  assert.deepEqual(await response.json(), {
+    format: "pipeline",
+    model: "qwen-flash",
+    plan,
+    usage: { inputTokens: 75, outputTokens: 40, totalTokens: 115 },
+  });
+  await expectError(await client.post("/annotate", TASK), 429, "gateway_rate_limit");
+});
+
+test("rejects untrusted pipeline output and omits raw provider content on errors", async (t) => {
+  const client = await runServer(t, {
+    fetchImpl: () =>
+      Response.json({
+        choices: [
+          {
+            finish_reason: "stop",
+            message: {
+              content: JSON.stringify({
+                operations: [{ type: "script", code: "private-response" }],
+              }),
+            },
+          },
+        ],
+      }),
+  });
+  const error = await expectError(
+    await client.post("/plan", { instruction: "清洗" }),
+    502,
+    "invalid_output",
+  );
+  assert.doesNotMatch(JSON.stringify(error), /private-response/);
+});

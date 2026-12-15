@@ -1,0 +1,89 @@
+.plan-modal {
+  background: #fff;
+  width: min(570px, calc(100vw - 24px));
+  padding: 0;
+  max-height: 92dvh;
+  border: 1px solid var(--tw-border);
+  border-radius: 14px;
+  color: var(--tw-text);
+  box-shadow: 0 24px 68px #1a2c533b;
+}
+.plan-modal::backdrop {
+  background: #101f3e61;
+}
+.plan-modal > form > header,
+.plan-modal > form > footer,
+.plan-mode,
+.plan-examples,
+.plan-result h3 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.plan-modal > form > header {
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--tw-border);
+}
+.plan-modal > form > header > svg,
+.plan-result h3 svg {
+  color: var(--tw-primary);
+}
+.plan-modal > form > header button {
+  color: var(--tw-muted);
+  margin-left: auto;
+  background: transparent;
+  padding: 4px;
+  border: 0;
+}
+.plan-content {
+  padding: 18px 20px;
+}
+.plan-mode,
+.plan-examples {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.plan-mode > span,
+.plan-mode select,
+.plan-examples button {
+  background: #f1f5ff;
+  color: #234db8;
+  border: 1px solid #d9e4fa;
+  padding: 5px 9px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+.plan-examples span {
+  font-size: 13px;
+  color: var(--tw-muted);
+}
+.plan-examples button:hover {
+  background: #e1ebff;
+}
+.plan-modal .tw-field textarea {
+  padding: 11px;
+  line-height: 1.6;
+}
+.plan-result {
+  border: 1px solid var(--tw-border);
+  background: #f7f9fe;
+  padding: 14px;
+  border-radius: 9px;
+  overflow-wrap: anywhere;
+}
+.plan-result ol {
+  padding-left: 22px;
+  margin: 9px 0;
+  line-height: 1.8;
+}
+.plan-result li::marker {
+  color: var(--tw-muted);
+}
+.plan-modal > form > footer {
+  justify-content: end;
+  padding: 14px 20px;
+  border-top: 1px solid var(--tw-border);
+}
+.plan-modal > form > footer .tw-button {
+  padding-inline: 16px;
+}

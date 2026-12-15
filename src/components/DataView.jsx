@@ -19,7 +19,7 @@ import { ChevronDownIcon } from "./icons";
 
 const GridView = lazy(() => import("./GridView"));
 const JsonTreeView = lazy(() => import("./JsonTreeView"));
-const GeoView = lazy(() => import("./GeoView"));
+const GeoView = import.meta.env.MODE === "sites" ? JsonTreeView : lazy(() => import("./GeoView"));
 
 export const SimpleTypeView = ({ data, type }) => {
   const value = formatValue({ data, type });

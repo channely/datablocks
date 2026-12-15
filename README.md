@@ -14,6 +14,9 @@ text training data. The workbench supports UTF-8 CSV, JSONL, and top-level JSON 
 text SFT, single-label classification, and single-turn DPO preference pairs. It groups source
 records for validation splits and creates SHA-256 delivery manifests.
 
+Connect a table to **Misc → Training** to pass the current rows to a new training project.
+See the [中文使用指南 · 从画布编排到训练数据交付](docs/TRAINING-PIPELINES.md) for a hands-on example.
+
 Projects are stored in the current browser. Run the dedicated training build for customer data
 and optional Alibaba Bailian annotation. Keeping it on a separate origin isolates its data from
 code executed by the canvas. See the [training deployment and operations guide](docs/TRAINING-DEPLOY.md).

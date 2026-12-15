@@ -1,0 +1,35 @@
+.tw-review-rubric[open] > summary {
+  margin-bottom: 10px;
+}
+
+/* Large QA batches can include hundreds of full conversations. */
+.tw-review-sample {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 160px;
+}
+
+.tw-review-sample > div:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.tw-review-sample .tw-record-text,
+.tw-detail .tw-record-text,
+.tw-review-rubric .tw-record-text {
+  max-block-size: min(38vh, 360px);
+  overflow: auto;
+  scrollbar-gutter: stable;
+}
+
+.tw-review-sample .tw-details ol,
+.tw-detail .tw-details ol {
+  max-block-size: min(60vh, 680px);
+  overflow: auto;
+  padding-inline-start: 28px;
+}
+
+.tw-review-sample .tw-details ol .tw-record-text,
+.tw-detail .tw-details ol .tw-record-text {
+  max-block-size: none;
+  overflow: visible;
+}

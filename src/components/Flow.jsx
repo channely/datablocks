@@ -3,7 +3,8 @@
  * forwards changes, selection, and canvas interactions (context-menu library, minimap, layout).
  */
 import { memo, useCallback, useMemo } from "react";
-import { Background, ControlButton, Controls, MiniMap, ReactFlow } from "@xyflow/react";
+import { ControlButton } from "@xyflow/react";
+import Canvas from "./Canvas";
 import useStore from "../store";
 import { getNodeTypes } from "../blocks/registry";
 import { getFlowRect } from "../lib/download";
@@ -65,7 +66,7 @@ export const Flow = memo(() => {
 
   return (
     <div className="relative h-full w-full">
-      <ReactFlow
+      <Canvas
         nodes={nodes}
         edges={edges}
         onNodesChange={onNodesChange}
@@ -75,25 +76,28 @@ export const Flow = memo(() => {
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
         onInit={onInit}
-        onlyRenderVisibleElements={false}
-        minZoom={0.5}
-        maxZoom={2}
         onPaneContextMenu={onPaneContextMenu}
         id="reactflow"
-      >
-        <Controls showInteractive={false}>
-          <ControlButton
-            id="react-flow__controls-layout"
-            onClick={() => autoLayout && autoLayout()}
-            title="layout nodes"
-            aria-label="layout nodes"
-          >
-            <LayoutIcon />
-          </ControlButton>
-        </Controls>
-        <MiniMap maskColor="rgba(34,33,56,0.7)" style={MINIMAP_STYLE} nodeColor={colors.bg.light} />
-        <Background color="#343C43" />
-      </ReactFlow>
+        controls={{
+          showInteractive: false,
+          children: (
+            <ControlButton
+              id="react-flow__controls-layout"
+              onClick={() => autoLayout && autoLayout()}
+              title="layout nodes"
+              aria-label="layout nodes"
+            >
+              <LayoutIcon />
+            </ControlButton>
+          ),
+        }}
+        miniMap={{
+          maskColor: "rgba(34,33,56,0.7)",
+          style: MINIMAP_STYLE,
+          nodeColor: colors.bg.light,
+        }}
+        background={{ color: "#343C43" }}
+      />
     </div>
   );
 });

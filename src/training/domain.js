@@ -132,7 +132,7 @@ function maskCredentials(text, redactions) {
 
 function redactText(text, recipe, redactions) {
   if (recipe.redactCredentials) text = maskCredentials(text, redactions);
-  if (recipe.redactEmail) {
+  if (recipe.redactEmail && text.includes("@")) {
     text = text.replace(EMAIL_PATTERN, () => {
       redactions.email += 1;
       return "[邮箱]";
@@ -157,8 +157,111 @@ function redactText(text, recipe, redactions) {
   return text;
 }
 
-function cleanText(value, recipe, redactions) {
-  return redactText(normalizeText(value, recipe), recipe, redactions);
+const FILTER_ISSUE = "输入未通过管线筛选，请检查筛选条件并重新运行。";
+const EXPANSION_ISSUE = "替换后的单条记录增量超过 1048576 个字符，请缩短替换文本。";
+const SEND_MASKS = Object.freeze({
+  redactEmail: true,
+  redactPhone: true,
+  redactIpv4: true,
+  redactCredentials: true,
+});
+
+export function hasPipelineExclusion(issues) {
+  return (
+    Array.isArray(issues) && (issues.includes(FILTER_ISSUE) || issues.includes(EXPANSION_ISSUE))
+  );
+}
+
+const filters = new Map([
+  ["includes", (input, text) => input.includes(text)],
+  ["excludes", (input, text) => !input.includes(text)],
+  ["startsWith", (input, text) => input.startsWith(text)],
+  ["endsWith", (input, text) => input.endsWith(text)],
+]);
+
+function validOperand(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= 1024;
+}
+
+function validOperation(operation) {
+  switch (operation?.type) {
+    case "replace":
+      return (
+        validOperand(operation.find) &&
+        typeof operation.replace === "string" &&
+        operation.replace.length <= 1024
+      );
+    case "filter":
+      return filters.has(operation.match) && validOperand(operation.text);
+    case "clean":
+    case "mask":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function withContext(text, context) {
+  return context?.trim() && text.trim() ? `${text}\n\n${context}` : text;
+}
+
+// Keep a single expansion budget for the entire row, including all conversation turns.
+function createCleaner(recipe, redactions, issues, { previous, review, forceRedaction }) {
+  const { operations } = recipe;
+  if (operations == null) {
+    return (value, { context, labelRule } = {}) => {
+      const counts = labelRule ? emptyRedactions() : redactions;
+      const text = redactText(normalizeText(value, recipe), recipe, counts);
+      if (typeof context !== "string") return text;
+      return withContext(text, redactText(normalizeText(context, recipe), recipe, counts));
+    };
+  }
+  if (!Array.isArray(operations) || operations.length > 64 || !operations.every(validOperation)) {
+    throw new Error("管线包含无效的文本处理规则，请检查筛选与替换节点。");
+  }
+  let remaining = 1024 * 1024;
+  function transform(text, operation, counts, label) {
+    if (operation.type === "clean") return normalizeText(text, operation);
+    if (operation.type === "mask") return redactText(text, operation, counts);
+    // A review edits the transformed draft. Replaying replacements could change it again.
+    if (operation.type !== "replace" || label || review || remaining < 0) return text;
+    const { find, replace } = operation;
+    const growth = replace.length - find.length;
+    if (growth > 0) {
+      for (let at = text.indexOf(find); at >= 0; at = text.indexOf(find, at + find.length)) {
+        remaining -= growth;
+        if (remaining < 0) {
+          issues.push(EXPANSION_ISSUE);
+          return text;
+        }
+      }
+    }
+    // A callback ensures that user-supplied $&, $' and similar strings are literal.
+    return text.replaceAll(find, () => replace);
+  }
+  return (value, { input, context, prior, label, labelRule } = {}) => {
+    let text = typeof value === "string" ? value : "";
+    const counts = labelRule ? emptyRedactions() : redactions;
+    if (forceRedaction) return redactText(text, recipe, counts);
+    if (review && !labelRule && (!previous || prior === text)) return text;
+    const checkFilters = input && (!review || prior !== undefined);
+    let extra = typeof context === "string" ? context : "";
+    for (const operation of operations) {
+      if (operation.type === "filter") {
+        if (
+          checkFilters &&
+          !issues.includes(FILTER_ISSUE) &&
+          !filters.get(operation.match)(withContext(text, extra), operation.text)
+        ) {
+          issues.push(FILTER_ISSUE);
+        }
+        continue;
+      }
+      text = transform(text, operation, counts, label);
+      if (extra) extra = transform(extra, operation, counts, false);
+    }
+    return withContext(text, extra);
+  };
 }
 
 function getField(row, name) {
@@ -254,7 +357,7 @@ export function hasUnsupportedSftToolMessages(issues) {
   );
 }
 
-function processMessages({ messages, context }, recipe, redactions, issues) {
+function processMessages({ messages, context }, recipe, clean, issues, previous) {
   if (!Array.isArray(messages) || messages.length === 0) {
     if (issues.length === 0) issues.push("对话需要包含至少一条消息。");
     messages = [];
@@ -262,9 +365,6 @@ function processMessages({ messages, context }, recipe, redactions, issues) {
   if (context != null && typeof context !== "string") {
     issues.push(INVALID_SFT_CONTEXT_ISSUE);
   }
-  const cleanedContext = typeof context === "string" ? cleanText(context, recipe, redactions) : "";
-  const hasContext = Boolean(cleanedContext.trim());
-
   let hasCanonicalTurns = false;
   let hasShareGptTurns = false;
   for (const message of messages) {
@@ -279,6 +379,9 @@ function processMessages({ messages, context }, recipe, redactions, issues) {
     issues.push("同一对话的消息需要统一使用 role/content 或 from/value。");
   }
   const useShareGpt = hasShareGptTurns && !hasCanonicalTurns;
+  const lastInput = messages.findLastIndex((message) =>
+    useShareGpt ? message?.from === "human" : message?.role === "user",
+  );
 
   let expected = "user";
   const cleaned = messages.map((message, index) => {
@@ -288,7 +391,11 @@ function processMessages({ messages, context }, recipe, redactions, issues) {
         ? message.role
         : "";
     const rawContent = useShareGpt ? message?.value : message?.content;
-    const content = cleanText(rawContent, recipe, redactions);
+    const content = clean(rawContent, {
+      input: index === lastInput,
+      context: index === lastInput ? context : undefined,
+      prior: previous?.messages?.[index]?.content,
+    });
     const finalAssistant = role === "assistant" && index === messages.length - 1;
     if (!(role === "system" && index === 0)) {
       if (role !== expected) issues.push(`第 ${index + 1} 条消息应为 ${expected} 角色。`);
@@ -307,13 +414,7 @@ function processMessages({ messages, context }, recipe, redactions, issues) {
     if (hasToolCalls(message) || isToolRole) {
       issues.push(`第 ${index + 1} 条消息包含工具调用，无法导出为纯文本对话。`);
     }
-    const result = {
-      role,
-      content:
-        hasContext && role === "user" && content.trim()
-          ? `${content}\n\n${cleanedContext}`
-          : content,
-    };
+    const result = { role, content };
     if (message?.weight !== undefined) {
       if (role !== "assistant" || (message.weight !== 0 && message.weight !== 1)) {
         issues.push(`第 ${index + 1} 条消息的训练权重无效。`);
@@ -362,11 +463,11 @@ function getAllowedLabels(allowedLabels) {
   return typeof allowedLabels === "string" ? allowedLabels.split(/[,，\r\n]+/u) : [];
 }
 
-function processClassification(row, mapping, recipe, allowedLabels, redactions, issues) {
-  const input = cleanText(getField(row, mapping.text), recipe, redactions);
-  const target = cleanText(getField(row, mapping.label), recipe, redactions);
+function processClassification(row, mapping, recipe, allowedLabels, clean, issues, previous) {
+  const input = clean(getField(row, mapping.text), { input: true, prior: previous?.text });
+  const target = clean(getField(row, mapping.label), { label: true, prior: previous?.label });
   const labels = getAllowedLabels(allowedLabels)
-    .map((label) => cleanText(label, recipe, emptyRedactions()))
+    .map((label) => clean(label, { label: true, labelRule: true }))
     .filter((label) => label.trim());
   checkInputLength(input.length, recipe, issues);
   if (!input.trim()) issues.push("分类文本为空或不是文本。");
@@ -386,7 +487,7 @@ function isTextMessage(message, role) {
   return message?.role === role && typeof message.content === "string" && !hasToolCalls(message);
 }
 
-function readPreferencePrompt(value, recipe, issues) {
+function readPreferencePrompt(value, issues) {
   if (Array.isArray(value) && value.length === 1 && isTextMessage(value[0], "user")) {
     value = value[0].content;
   }
@@ -394,12 +495,21 @@ function readPreferencePrompt(value, recipe, issues) {
     issues.push("偏好提示仅支持文本或一条用户消息。");
     return "";
   }
-  const prompt = normalizeText(value, recipe);
-  if (!prompt.trim()) issues.push("偏好数据缺少提示。");
-  return prompt;
+  return value ?? "";
 }
 
-function readPreferenceAnswer(value, { prompt, label, missingIssue, recipe, redactions, issues }) {
+function normalizePrompt(text, recipe) {
+  if (!recipe.operations) return normalizeText(text, recipe);
+  for (const step of recipe.operations) {
+    if (step.type === "clean") text = normalizeText(text, step);
+  }
+  return text;
+}
+
+function readPreferenceAnswer(
+  value,
+  { prompt, label, missingIssue, recipe, clean, issues, prior },
+) {
   if (Array.isArray(value)) {
     if (value.length === 1 && isTextMessage(value[0], "assistant")) {
       value = value[0].content;
@@ -409,7 +519,10 @@ function readPreferenceAnswer(value, { prompt, label, missingIssue, recipe, reda
       isTextMessage(value[1], "assistant")
     ) {
       // Compare before redaction so two distinct source prompts cannot match through shared masks.
-      if (!prompt.trim() || normalizeText(value[0].content, recipe) !== prompt) {
+      if (
+        !prompt.trim() ||
+        normalizePrompt(value[0].content, recipe) !== normalizePrompt(prompt, recipe)
+      ) {
         issues.push(`${label}分支的用户消息与偏好提示不一致。`);
         return "";
       }
@@ -420,7 +533,7 @@ function readPreferenceAnswer(value, { prompt, label, missingIssue, recipe, reda
     issues.push(`${label}分支需要文本、单条助手消息或一组用户与助手消息。`);
     return "";
   }
-  const answer = cleanText(value, recipe, redactions);
+  const answer = clean(value, { prior });
   if (!answer.trim()) {
     issues.push(missingIssue);
     return "";
@@ -428,18 +541,21 @@ function readPreferenceAnswer(value, { prompt, label, missingIssue, recipe, reda
   return answer;
 }
 
-function processPreference(row, mapping, recipe, redactions, issues) {
-  const prompt = readPreferencePrompt(getField(row, mapping.prompt), recipe, issues);
-  const input = redactText(prompt, recipe, redactions);
-  const shared = { prompt, recipe, redactions, issues };
+function processPreference(row, mapping, recipe, clean, issues, previous) {
+  const prompt = readPreferencePrompt(getField(row, mapping.prompt), issues);
+  const input = clean(prompt, { input: true, prior: previous?.prompt?.[0]?.content });
+  if (!input.trim() && !issues.length) issues.push("偏好数据缺少提示。");
+  const shared = { prompt, recipe, clean, issues };
   const target = readPreferenceAnswer(getField(row, mapping.chosen), {
     ...shared,
     label: "优选",
+    prior: previous?.chosen?.[0]?.content,
     missingIssue: MISSING_PREFERENCE_CHOSEN_ISSUE,
   });
   const rejectedText = readPreferenceAnswer(getField(row, mapping.rejected), {
     ...shared,
     label: "对照",
+    prior: previous?.rejected?.[0]?.content,
     missingIssue: MISSING_PREFERENCE_REJECTED_ISSUE,
   });
   checkInputLength(input.length, recipe, issues);
@@ -462,10 +578,8 @@ function processPreference(row, mapping, recipe, redactions, issues) {
 }
 
 /** Build a reviewable draft while retaining a separate, exportable value for valid rows. */
-export function processRow(
-  row,
-  { template = DEFAULT_TEMPLATE, mapping, recipe, allowedLabels } = {},
-) {
+export function processRow(row, options = {}) {
+  const { template = DEFAULT_TEMPLATE, mapping, recipe, allowedLabels, previous } = options;
   const issues = [];
   const redactions = emptyRedactions();
   if (row === null || typeof row !== "object" || Array.isArray(row)) {
@@ -473,7 +587,12 @@ export function processRow(
     issues.push("数据记录必须是包含字段的对象。");
   }
   const sourceMapping = { ...mappingDefaults(template), ...mapping };
-  const cleanRecipe = { ...DEFAULT_RECIPE, ...recipe };
+  const cleanRecipe = {
+    ...DEFAULT_RECIPE,
+    ...recipe,
+    ...(options.forceRedaction ? SEND_MASKS : {}),
+  };
+  const clean = createCleaner(cleanRecipe, redactions, issues, options);
   let result;
   if (template === "classification") {
     result = processClassification(
@@ -481,17 +600,19 @@ export function processRow(
       sourceMapping,
       cleanRecipe,
       allowedLabels,
-      redactions,
+      clean,
       issues,
+      previous,
     );
   } else if (template === "preference") {
-    result = processPreference(row, sourceMapping, cleanRecipe, redactions, issues);
+    result = processPreference(row, sourceMapping, cleanRecipe, clean, issues, previous);
   } else {
     result = processMessages(
       readMessages(row, sourceMapping, issues),
       cleanRecipe,
-      redactions,
+      clean,
       issues,
+      previous,
     );
   }
   const source = getField(row, sourceMapping.group);
@@ -510,8 +631,13 @@ export function processRow(
 }
 
 /** Review uses export-shaped fields even when the source used different field names. */
-export function validateValue(value, options) {
-  return processRow(value, { ...options, mapping: mappingDefaults(options?.template) });
+export function validateValue(value, options, previous) {
+  return processRow(value, {
+    ...options,
+    mapping: mappingDefaults(options?.template),
+    review: true,
+    previous,
+  });
 }
 
 /** FNV-1a over UTF-16 code units for repeatable sampling and split assignment. */

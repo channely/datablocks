@@ -3,6 +3,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import process from "node:process";
 import { URL } from "node:url";
 import { TextDecoder } from "node:util";
+import { MAX_INSTRUCTION, MAX_PLAN_STEPS, validatePlan } from "../src/training/planSchema.js";
 
 const DEFAULT_MODEL = "qwen-plus";
 const DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1";
@@ -216,7 +217,45 @@ function validateTask(body, config) {
   };
 }
 
+function planningTask(body, config) {
+  const model = selectModel(body, config);
+  if (!isText(body.instruction, MAX_INSTRUCTION)) {
+    throw invalidInput(`请输入 1–${MAX_INSTRUCTION} 字的管线要求。`);
+  }
+  return { format: "pipeline", model, instruction: body.instruction };
+}
+
+const PLAN_GUIDANCE = [
+  "Translate the requested data preparation steps into one JSON object.",
+  "Return only requested settings. No code, URLs, explanations, source rows or project metadata.",
+  `Required operations is an ordered array of at most ${MAX_PLAN_STEPS} steps. It may be empty for settings-only requests.`,
+  "Step alternatives (provide every field, set unused options to false):",
+  '{"type":"clean","trim":true,"normalizeUnicode":true,"normalizeNewlines":true},',
+  '{"type":"mask","redactEmail":true,"redactPhone":true,"redactIpv4":true,"redactCredentials":true},',
+  '{"type":"replace","find":"literal","replace":"replacement or empty string"},',
+  '{"type":"filter","match":"includes","text":"literal"}.',
+  "Allowed filter match values: includes, excludes, startsWith, endsWith.",
+  "Optional top-level integer settings: minLength 0–100000, maxLength 0–1000000, sampleSize 1–200, validationPercent 0–99.",
+  "Use the optional boolean ai only for an explicit request to add or skip the AI annotation step.",
+  "The pipeline already includes exact deduplication and human review. For unsupported requests return an empty object.",
+].join(" ");
+
 function buildPrompt(task) {
+  if (task.format === "pipeline") {
+    return {
+      model: task.model,
+      stream: false,
+      enable_thinking: false,
+      temperature: 0,
+      response_format: { type: "json_object" },
+      max_tokens: 1200,
+      messages: [
+        { role: "system", content: PLAN_GUIDANCE },
+        { role: "user", content: JSON.stringify({ instruction: task.instruction }) },
+      ],
+    };
+  }
+
   const sft = task.format === "sft";
   const instruction = sft
     ? 'Draft or repair a grounded training reference answer according to the rubric. Use the same language as the source unless the rubric specifies otherwise. Each item is {"id": string, "answer": string, "reason": string}.'
@@ -242,17 +281,18 @@ function buildPrompt(task) {
   };
 }
 
-function normalizeSuggestions(data, task) {
+function readCompletion(data) {
   const choice = data?.choices?.[0];
   const content = choice?.message?.content;
   if (choice?.finish_reason !== "stop" || typeof content !== "string") throw invalidOutput();
-  let parsed;
   try {
-    parsed = JSON.parse(content);
+    return JSON.parse(content);
   } catch {
     throw invalidOutput();
   }
+}
 
+function normalizeSuggestions(parsed, task) {
   if (!Array.isArray(parsed?.suggestions) || parsed.suggestions.length !== task.rows.length) {
     throw invalidOutput();
   }
@@ -367,7 +407,7 @@ function makeLimiter(config, now) {
   };
 }
 
-async function requestSuggestions({ task, res, config, fetchImpl, reserve }) {
+async function requestCompletion({ task, res, config, fetchImpl, reserve }) {
   const prompt = buildPrompt(task);
   const body = JSON.stringify(prompt);
   const disconnected = new globalThis.AbortController();
@@ -393,7 +433,15 @@ async function requestSuggestions({ task, res, config, fetchImpl, reserve }) {
     }
     const data = await readProviderJson(response);
     usage = normalizeUsage(data?.usage);
-    return { suggestions: normalizeSuggestions(data, task), usage };
+    const completion = readCompletion(data);
+    if (task.format === "pipeline") {
+      try {
+        return { plan: validatePlan(completion), usage };
+      } catch {
+        throw invalidOutput();
+      }
+    }
+    return { suggestions: normalizeSuggestions(completion, task), usage };
   } catch (error) {
     if (timeout.aborted) throw new ApiError(504, "provider_timeout", "百炼调用超时，请稍后重试。");
     if (error instanceof ApiError) throw error;
@@ -441,7 +489,7 @@ export function createBailianGateway({
         });
         return true;
       }
-      if (route !== "/probe" && route !== "/annotate" && route !== "/status") {
+      if (!["/probe", "/annotate", "/status", "/plan"].includes(route)) {
         throw new ApiError(404, "not_found", "未找到该接口。");
       }
       const method = route === "/status" ? "GET" : "POST";
@@ -458,11 +506,12 @@ export function createBailianGateway({
 
       const body = await readRequestJson(req);
       const probe = route === "/probe";
-      const task = probe
-        ? { ...PROBE, model: selectModel(body, config) }
-        : validateTask(body, config);
+      let task;
+      if (probe) task = { ...PROBE, model: selectModel(body, config) };
+      else if (route === "/plan") task = planningTask(body, config);
+      else task = validateTask(body, config);
       if (res.destroyed) return true;
-      const result = await requestSuggestions({ task, res, config, fetchImpl, reserve });
+      const result = await requestCompletion({ task, res, config, fetchImpl, reserve });
       writeJson(
         res,
         200,

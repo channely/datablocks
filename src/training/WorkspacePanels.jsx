@@ -15,7 +15,13 @@ import {
   WandSparkles,
   X,
 } from "lucide-react";
-import { DEFAULT_RECIPE, INVALID_SFT_CONTEXT_ISSUE, hasUnsupportedSftToolMessages } from "./domain";
+import {
+  DEFAULT_RECIPE,
+  INVALID_SFT_CONTEXT_ISSUE,
+  hasPipelineExclusion,
+  hasUnsupportedSftToolMessages,
+} from "./domain";
+import "./review.css";
 
 const PAGE_SIZE = 50;
 const dataStatus = {
@@ -460,7 +466,16 @@ function DataProfile({ project, call, mapping, recipe, disabled }) {
   );
 }
 
-export function Preparation({ project, call, busy, onImport, onApply, onReview, importVersion }) {
+export function Preparation({
+  project,
+  call,
+  busy,
+  onImport,
+  onApply,
+  onReview,
+  onPipeline,
+  importVersion,
+}) {
   const [view, setView] = useState(project.recipeVersion && !project.dirty ? "processed" : "raw");
   const [mappingDraft, setMappingDraft] = useState(null);
   const [recipeDraft, setRecipeDraft] = useState(null);
@@ -469,6 +484,9 @@ export function Preparation({ project, call, busy, onImport, onApply, onReview, 
   const [previewing, setPreviewing] = useState(false);
   const mapping = mappingDraft || project.mapping || {};
   const recipe = recipeDraft || project.recipe || DEFAULT_RECIPE;
+  const pipeline = project.pipelineRun;
+  const hasPipeline = Boolean(pipeline || Array.isArray(project.recipe?.operations));
+  const usingPipeline = hasPipeline && !recipeDraft;
   const columns = project.columns || [];
   const classification = project.template === "classification";
   const preference = project.template === "preference";
@@ -504,6 +522,44 @@ export function Preparation({ project, call, busy, onImport, onApply, onReview, 
       )}
       {project.dirty && project.recipeVersion > 0 && (
         <p className="tw-alert">源数据或规则已变更。重新应用清洗后可以审核和交付当前版本。</p>
+      )}
+      {hasPipeline && (
+        <div className="tw-panel tw-stack">
+          <div className="tw-panel-title">
+            <WandSparkles size={18} />
+            <h2>{pipeline ? `${pipeline.name} · v${pipeline.version}` : "已运行管线"}</h2>
+          </div>
+          <p className="tw-muted">
+            {usingPipeline
+              ? "当前映射与清洗规则来自已运行的管线。追加数据后可以沿用这些规则，也可以在画布调整节点。"
+              : "应用普通配方将移除管线关联、替换与过滤规则及管线的抽检要求。已保存的管线可在画布重新运行。"}
+          </p>
+          <div className="tw-toolbar">
+            {usingPipeline && onPipeline && (
+              <button
+                type="button"
+                className="tw-button tw-primary"
+                onClick={onPipeline}
+                disabled={busy}
+              >
+                编辑管线
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="training-recipe-mode"
+              className="tw-button"
+              disabled={busy || previewing}
+              onClick={() => {
+                setMappingDraft(null);
+                setPreview(null);
+                setRecipeDraft(usingPipeline ? { ...project.recipe, operations: undefined } : null);
+              }}
+            >
+              {usingPipeline ? "切换为普通配方" : "取消切换，沿用管线"}
+            </button>
+          </div>
+        </div>
       )}
       <div className="tw-grid tw-prep-grid">
         <section className="tw-panel tw-stack">
@@ -576,6 +632,7 @@ export function Preparation({ project, call, busy, onImport, onApply, onReview, 
                 <select
                   data-testid={"training-map-" + key}
                   aria-label={mappingLabels[key]}
+                  disabled={usingPipeline || busy}
                   value={mapping[key] || ""}
                   onChange={(event) => {
                     setMappingDraft({ ...mapping, [key]: event.target.value });
@@ -606,50 +663,56 @@ export function Preparation({ project, call, busy, onImport, onApply, onReview, 
           <WandSparkles size={20} />
           <h2>清洗配方</h2>
         </div>
-        <div className="tw-checks">
-          {recipeOptions.map(([key, label, testId]) => (
-            <label key={key}>
-              <input
-                type="checkbox"
-                data-testid={testId}
-                checked={Boolean(recipe[key])}
-                onChange={(event) => {
-                  setRecipeDraft({ ...recipe, [key]: event.target.checked });
-                  setPreview(null);
-                }}
-              />{" "}
-              {label}
-            </label>
-          ))}
-        </div>
-        <div className="tw-toolbar">
-          <label className="tw-field tw-inline-field">
-            <span>最短字符</span>
-            <input
-              type="number"
-              min="0"
-              max="100000"
-              value={recipe.minLength ?? 0}
-              onChange={(event) => {
-                setRecipeDraft({ ...recipe, minLength: Number(event.target.value) });
-                setPreview(null);
-              }}
-            />
-          </label>
-          <label className="tw-field tw-inline-field">
-            <span>最长字符</span>
-            <input
-              type="number"
-              min="0"
-              max="1000000"
-              value={recipe.maxLength ?? 0}
-              onChange={(event) => {
-                setRecipeDraft({ ...recipe, maxLength: Number(event.target.value) });
-                setPreview(null);
-              }}
-            />
-          </label>
-        </div>
+        {usingPipeline ? (
+          <p className="tw-muted">按已保存的节点顺序执行，可先预览前 8 条的处理结果。</p>
+        ) : (
+          <>
+            <div className="tw-checks">
+              {recipeOptions.map(([key, label, testId]) => (
+                <label key={key}>
+                  <input
+                    type="checkbox"
+                    data-testid={testId}
+                    checked={Boolean(recipe[key])}
+                    onChange={(event) => {
+                      setRecipeDraft({ ...recipe, [key]: event.target.checked });
+                      setPreview(null);
+                    }}
+                  />{" "}
+                  {label}
+                </label>
+              ))}
+            </div>
+            <div className="tw-toolbar">
+              <label className="tw-field tw-inline-field">
+                <span>最短字符</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="100000"
+                  value={recipe.minLength ?? 0}
+                  onChange={(event) => {
+                    setRecipeDraft({ ...recipe, minLength: Number(event.target.value) });
+                    setPreview(null);
+                  }}
+                />
+              </label>
+              <label className="tw-field tw-inline-field">
+                <span>最长字符</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="1000000"
+                  value={recipe.maxLength ?? 0}
+                  onChange={(event) => {
+                    setRecipeDraft({ ...recipe, maxLength: Number(event.target.value) });
+                    setPreview(null);
+                  }}
+                />
+              </label>
+            </div>
+          </>
+        )}
         <div className="tw-toolbar">
           <button
             type="button"
@@ -683,7 +746,7 @@ export function Preparation({ project, call, busy, onImport, onApply, onReview, 
               }
             }}
           >
-            应用清洗 <ArrowRight size={16} />
+            {usingPipeline ? "沿用管线清洗" : "应用清洗"} <ArrowRight size={16} />
           </button>
         </div>
         {feedback(error)}
@@ -771,27 +834,122 @@ const conversationRoles = new Map([
   ["assistant", "助手"],
 ]);
 
-function SftConversation({ messages }) {
+function SftConversation({ messages, forQuality = false }) {
+  const [expanded, setExpanded] = useState(false);
   if (!messages?.length) return null;
   return (
-    <details className="tw-details" data-testid="training-sft-conversation">
-      <summary data-testid="training-sft-conversation-toggle">完整对话（清洗结果）</summary>
-      <ol className="tw-stack">
-        {messages.map(({ role, content, weight }, index) => (
-          // Positions identify turns in this read-only transcript.
-          // eslint-disable-next-line @eslint-react/no-array-index-key
-          <li key={index}>
-            <strong>{conversationRoles.get(role) ?? (role || "未知角色")}</strong>
-            {role === "assistant" && <small className="tw-muted"> · 训练权重 {weight ?? 1}</small>}
-            <p className="tw-record-text">{content || "空消息"}</p>
-          </li>
-        ))}
-      </ol>
+    <details
+      className="tw-details"
+      data-testid="training-sft-conversation"
+      onToggle={(event) => setExpanded(event.currentTarget.open)}
+    >
+      <summary data-testid="training-sft-conversation-toggle">
+        完整对话（{forQuality ? "审核稿" : "清洗结果"} · {messages.length} 条消息）
+      </summary>
+      {expanded && (
+        <ol className="tw-stack">
+          {messages.map(({ role, content, weight }, index) => (
+            // Positions identify turns in this read-only transcript.
+            // eslint-disable-next-line @eslint-react/no-array-index-key
+            <li key={index}>
+              <strong>{conversationRoles.get(role) ?? (role || "未知角色")}</strong>
+              {role === "assistant" && (
+                <small className="tw-muted"> · 训练权重 {weight ?? 1}</small>
+              )}
+              <p className="tw-record-text">{content || "空消息"}</p>
+            </li>
+          ))}
+        </ol>
+      )}
     </details>
   );
 }
 
-function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
+function Rubric({ project, call, refresh, disabled }) {
+  const [draft, setDraft] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const rubric = draft ?? project.rubric ?? "";
+  const changed = rubric.trim() !== project.rubric;
+
+  async function save() {
+    setError("");
+    setSaving(true);
+    try {
+      await call("updateProject", { projectId: project.id, rubric: rubric.trim() });
+      await refresh(project.id);
+      setDraft(null);
+    } catch (failure) {
+      setError(failure.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <details className="tw-details tw-review-rubric" data-testid="training-rubric">
+      <summary data-testid="training-rubric-toggle">标注指南 · v{project.rubricVersion}</summary>
+      {project.template === "preference" && call ? (
+        <div className="tw-stack">
+          <label className="tw-field">
+            <span>偏好判定标准</span>
+            <textarea
+              value={rubric}
+              rows={3}
+              disabled={saving || disabled}
+              maxLength={8000}
+              data-testid="training-rubric-text"
+              onChange={(event) => setDraft(event.target.value)}
+            />
+          </label>
+          <div className="tw-toolbar">
+            <button
+              className="tw-button"
+              type="button"
+              data-testid="training-rubric-save"
+              disabled={disabled || saving || !changed || !rubric.trim()}
+              onClick={save}
+            >
+              保存指南
+            </button>
+            {changed && project.counts.approved > 0 && (
+              <span className="tw-muted">保存后需重新清洗，按新指南复核已通过的记录。</span>
+            )}
+          </div>
+          {feedback(error)}
+        </div>
+      ) : (
+        <p className="tw-record-text">{project.rubric}</p>
+      )}
+      {project.allowedLabels?.length > 0 && (
+        <p className="tw-record-text">可用标签 · {project.allowedLabels.join("、")}</p>
+      )}
+    </details>
+  );
+}
+
+function PreviousReview({ previous }) {
+  const { version, reason, draft, review, qa } = previous;
+  return (
+    <details className="tw-details" data-testid="training-previous-review">
+      <summary>上次审核 · 配方 v{version}</summary>
+      <p className="tw-record-text">{reason}</p>
+      {review && (
+        <p className="tw-record-text">
+          <Badge status={review.decision} /> {review.reason}
+        </p>
+      )}
+      {qa && (
+        <p className="tw-record-text">
+          {qa.decision === "pass" ? "抽检通过" : "抽检退回"} {qa.reason}
+        </p>
+      )}
+      <pre>{JSON.stringify(draft, null, 2)}</pre>
+    </details>
+  );
+}
+
+function ReviewDetail({ row, template, submit, busy, error, rubricVersion, allowedLabels }) {
   const [target, setTarget] = useState(row.target || "");
   const [rejectedTarget, setRejectedTarget] = useState(row.rejectedText || "");
   const [note, setNote] = useState("");
@@ -802,11 +960,15 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
   const suggestion = row.suggestion?.suggestion || row.suggestion;
   const suggestionValue = suggestion?.answer || suggestion?.label;
   const suggestionIsCurrent =
-    row.suggestion?.rubricVersion == null || row.suggestion.rubricVersion === rubricVersion;
+    !row.suggestion?.stale &&
+    (row.suggestion?.revision == null || row.suggestion.revision === row.revision) &&
+    (row.suggestion?.rubricVersion == null || row.suggestion.rubricVersion === rubricVersion);
   const invalidContext = row.issues?.includes(INVALID_SFT_CONTEXT_ISSUE);
   const unsupportedTools = template === "sft" && hasUnsupportedSftToolMessages(row.issues ?? []);
   const canApprove =
     !busy &&
+    !row.quarantined &&
+    !hasPipelineExclusion(row.issues ?? []) &&
     !invalidContext &&
     !unsupportedTools &&
     Boolean(preferred) &&
@@ -818,13 +980,21 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
   useEffect(() => {
     const onKey = (event) => {
       if (!event.ctrlKey && !event.metaKey) return;
-      if (!canApprove || event.key !== "Enter") return;
+      if (event.key !== "Enter" || event.isComposing || event.repeat || busy) return;
+      if (event.target !== document.body && !event.target.closest(".tw-detail")) return;
+      if (event.altKey) return;
+      if (!event.shiftKey && !canApprove) return;
       event.preventDefault();
-      submit(row, "approved", editedValue(template, row, target, rejectedTarget), note);
+      submit(
+        row,
+        event.shiftKey ? "rejected" : "approved",
+        editedValue(template, row, target, rejectedTarget),
+        note,
+      );
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [canApprove, note, rejectedTarget, row, submit, target, template]);
+  }, [busy, canApprove, note, rejectedTarget, row, submit, target, template]);
 
   return (
     <section className="tw-panel tw-detail tw-stack" aria-label="样本审核">
@@ -850,6 +1020,10 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
           <pre>{JSON.stringify(row.original || {}, null, 2)}</pre>
         </div>
       </details>
+      {row.previousReview && <PreviousReview previous={row.previousReview} />}
+      {row.qa?.decision === "fail" && (
+        <p className="tw-alert">抽检退回 · {row.qa.reason || "请重新审核"}</p>
+      )}
       {row.issues?.length > 0 && <p className="tw-alert">{row.issues.join("、")}</p>}
       {invalidContext && <p className="tw-muted">请更正源数据，使用文本上下文重新清洗后再审核。</p>}
       {unsupportedTools && <p className="tw-muted">请将源记录改为纯文本对话，再重新导入和清洗。</p>}
@@ -917,14 +1091,24 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
         <label className="tw-field">
           <span>{template === "classification" ? "验收标签" : "验收参考答案"}</span>
           {template === "classification" ? (
-            <input
-              data-testid="training-target"
-              value={target}
-              onChange={(event) => setTarget(event.target.value)}
-            />
+            <>
+              <input
+                data-testid="training-target"
+                list="training-allowed-labels"
+                disabled={busy}
+                value={target}
+                onChange={(event) => setTarget(event.target.value)}
+              />
+              <datalist id="training-allowed-labels">
+                {allowedLabels?.map((label) => (
+                  <option key={label} value={label} />
+                ))}
+              </datalist>
+            </>
           ) : (
             <textarea
               data-testid="training-target"
+              disabled={busy}
               value={target}
               onChange={(event) => setTarget(event.target.value)}
               rows={5}
@@ -936,6 +1120,7 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
         <span>备注</span>
         <input
           value={note}
+          disabled={busy}
           onChange={(event) => setNote(event.target.value)}
           placeholder="拒绝原因或修改说明"
         />
@@ -945,6 +1130,7 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
         <button
           className="tw-button tw-primary"
           data-testid="training-approve"
+          aria-keyshortcuts="Control+Enter Meta+Enter"
           type="button"
           disabled={!canApprove}
           onClick={() => review("approved")}
@@ -954,6 +1140,7 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
         <button
           className="tw-button"
           data-testid="training-reject"
+          aria-keyshortcuts="Control+Shift+Enter Meta+Shift+Enter"
           type="button"
           disabled={busy}
           onClick={() => review("rejected")}
@@ -971,7 +1158,7 @@ function ReviewDetail({ row, template, submit, busy, error, rubricVersion }) {
           </button>
         )}
       </div>
-      <span className="tw-muted">Ctrl / ⌘ + Enter 通过当前记录</span>
+      <span className="tw-muted">Ctrl / ⌘ + Enter 通过 · 加按 Shift 拒绝</span>
     </section>
   );
 }
@@ -996,7 +1183,8 @@ export function Review({ project, call, refresh }) {
         decision,
         value,
         reason,
-        ...(preference ? { revision: record.revision, version: record.version } : {}),
+        revision: record.revision,
+        version: record.version,
       });
       const index = data.rows.findIndex((item) => item.id === record.id);
       const following = data.rows[index + 1] || data.rows[index - 1];
@@ -1012,6 +1200,7 @@ export function Review({ project, call, refresh }) {
   return (
     <div className="tw-stack">
       <Metrics project={project} />
+      <Rubric project={project} call={call} refresh={refresh} disabled={busy} />
       {project.dirty && <p className="tw-alert">请先返回准备阶段，应用当前清洗配方。</p>}
       <div className={"tw-grid tw-review-grid" + (preference ? " tw-preference-review" : "")}>
         <section className="tw-panel tw-panel-table">
@@ -1071,6 +1260,7 @@ export function Review({ project, call, refresh }) {
             busy={busy || project.dirty}
             error={error}
             rubricVersion={project.rubricVersion}
+            allowedLabels={project.allowedLabels}
           />
         ) : (
           <section className="tw-panel tw-empty-panel">
@@ -1088,25 +1278,32 @@ export function Review({ project, call, refresh }) {
   );
 }
 
-export function Quality({ project, call, refresh }) {
-  const [sample, setSample] = useState(null);
-  const [seed, setSeed] = useState(42);
-  const [limit, setLimit] = useState(20);
+export function Quality({ project, call, refresh, defaults }) {
+  const { id: projectId, qaSample, dirty } = project;
+  const required = project.pipelineRun?.quality?.minPass ?? 0;
+  const settings = defaults ?? project.pipelineRun?.quality ?? qaSample;
+  const [loadedSample, setLoadedSample] = useState(null);
+  const sample =
+    !dirty && qaSample && loadedSample?.sampledAt === qaSample.sampledAt ? loadedSample : null;
+  const [seed, setSeed] = useState(settings?.seed ?? 42);
+  const [limit, setLimit] = useState(settings?.limit ?? 20);
   const [stratify, setStratify] = useState(
-    project.template === "classification" ? "label" : "source",
+    project.template === "classification" ? (settings?.stratify ?? "label") : "source",
   );
   const [minutes, setMinutes] = useState(project.reviewMinutes || 0);
   const [notes, setNotes] = useState({});
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const { id: projectId, qaSample, dirty } = project;
+  const loadedAt = loadedSample?.sampledAt;
   useEffect(() => {
-    if (!qaSample || dirty) return undefined;
+    // A QA decision returns the revised row. Do not reread every long conversation
+    // when the parent refreshes project statistics for the same sample.
+    if (qaSample?.pass == null || dirty || loadedAt === qaSample.sampledAt) return undefined;
     let current = true;
     const { seed, limit, stratify } = qaSample;
-    call("getSample", { projectId, seed, limit, stratify })
+    call("getSample", { projectId, seed, limit, stratify, expectedSampledAt: qaSample.sampledAt })
       .then((restored) => {
-        if (current) setSample(restored);
+        if (current) setLoadedSample(restored);
       })
       .catch((failure) => {
         if (current) setError(failure.message);
@@ -1114,7 +1311,7 @@ export function Quality({ project, call, refresh }) {
     return () => {
       current = false;
     };
-  }, [call, dirty, projectId, qaSample]);
+  }, [call, dirty, loadedAt, projectId, qaSample]);
   const summary = useMemo(
     () => ({
       pass: sample?.rows.filter((row) => row.qa?.decision === "pass").length || 0,
@@ -1128,8 +1325,8 @@ export function Quality({ project, call, refresh }) {
     setBusy(true);
     try {
       const sampled = await call("getSample", { projectId: project.id, seed, limit, stratify });
+      setLoadedSample(sampled);
       await refresh(project.id);
-      setSample(sampled);
     } catch (failure) {
       setError(failure.message);
     } finally {
@@ -1141,20 +1338,18 @@ export function Quality({ project, call, refresh }) {
     setBusy(true);
     setError("");
     try {
-      await call("recordQa", {
+      const { row: savedRow } = await call("recordQa", {
         projectId: project.id,
         rowId: row.id,
+        expectedSampledAt: sample.sampledAt,
         revision: row.revision,
         version: row.version,
         decision,
-        reason: notes[row.id] || "",
-        seed,
-        limit,
-        stratify,
+        reason: notes[row.id] ?? row.qa?.reason ?? "",
       });
-      setSample((saved) => ({
+      setLoadedSample((saved) => ({
         ...saved,
-        rows: saved.rows.map((item) => (item.id === row.id ? { ...item, qa: { decision } } : item)),
+        rows: saved.rows.map((item) => (item.id === row.id ? savedRow : item)),
       }));
       await refresh();
     } catch (failure) {
@@ -1176,22 +1371,37 @@ export function Quality({ project, call, refresh }) {
 
   const approved = project.counts?.approved || 0;
   const preference = project.template === "preference";
+  const validSample =
+    Number.isInteger(limit) && limit > 0 && limit <= 200 && Number.isSafeInteger(seed);
   const reviewed = summary.pass + summary.fail;
   const qualityRate = reviewed ? fmt(Math.round((summary.pass * 100) / reviewed)) + "%" : "—";
   const throughput = minutes > 0 ? fmt(Math.round((approved * 60) / minutes)) : "—";
   const tokens = project.aiUsage?.totalTokens || project.usage?.totalTokens || 0;
   return (
     <div className="tw-stack">
+      <Rubric project={project} />
       <section className="tw-panel tw-stack">
         <div className="tw-panel-title">
           <FlaskConical size={20} />
           <h2>分层抽检</h2>
         </div>
         <p className="tw-muted">从当前已审批集合复核。相同数据、分层规则和种子会抽取相同的样本。</p>
+        {qaSample && qaSample.pass == null && (
+          <p className="tw-alert">请为当前审核版本重新生成抽检样本。已记录的逐条质检结论会保留。</p>
+        )}
+        {required > 0 && (
+          <p className="tw-subtle" data-testid="training-qa-minimum">
+            管线要求本批至少通过 {fmt(required)} 条抽检，当前抽检合格 {fmt(qaSample?.pass)} 条。
+          </p>
+        )}
         <div className="tw-toolbar">
           <label className="tw-field">
             <span>分层依据</span>
-            <select value={stratify} onChange={(event) => setStratify(event.target.value)}>
+            <select
+              data-testid="training-qa-stratify"
+              value={stratify}
+              onChange={(event) => setStratify(event.target.value)}
+            >
               <option value="source">来源</option>
               {project.template === "classification" && <option value="label">标签</option>}
             </select>
@@ -1201,9 +1411,12 @@ export function Quality({ project, call, refresh }) {
             <input
               type="number"
               min="1"
-              max="100"
+              max="200"
+              data-testid="training-qa-limit"
               value={limit}
-              onChange={(event) => setLimit(Number(event.target.value))}
+              onChange={(event) =>
+                setLimit(event.target.value === "" ? "" : Number(event.target.value))
+              }
             />
           </label>
           <label className="tw-field tw-inline-field">
@@ -1211,23 +1424,28 @@ export function Quality({ project, call, refresh }) {
             <input
               type="number"
               value={seed}
-              onChange={(event) => setSeed(Number(event.target.value))}
+              data-testid="training-qa-seed"
+              onChange={(event) =>
+                setSeed(event.target.value === "" ? "" : Number(event.target.value))
+              }
             />
           </label>
           <button
             className="tw-button tw-primary"
             data-testid="training-qa-sample"
-            disabled={busy || !approved || project.dirty}
+            disabled={busy || !approved || project.dirty || !validSample}
             type="button"
             onClick={sampleRows}
           >
             生成抽检样本
           </button>
         </div>
+        {!validSample && <p className="tw-muted">样本数为 1–200 的整数，种子应为整数。</p>}
         {feedback(error)}
         {sample && (
           <p className="tw-subtle" data-testid="training-qa-stats">
-            抽检 {fmt(sample.rows.length)} 条 · 已复核 {fmt(reviewed)} 条 · 通过率 {qualityRate}
+            抽检 {fmt(sample.rows.length)} 条 · 已复核 {fmt(reviewed)} 条 · 通过率 {qualityRate} ·
+            按{sample.stratify === "label" ? "标签" : "来源"}分层 · 种子 {sample.seed}
           </p>
         )}
         {(sample?.strata || []).length > 0 && (
@@ -1243,9 +1461,14 @@ export function Quality({ project, call, refresh }) {
           </details>
         )}
         {(sample?.rows || []).map((row) => (
-          <article className="tw-qa-row" key={row.id}>
+          <article className="tw-qa-row tw-review-sample" key={row.id}>
             <div>
-              <strong>{previewText(row.input)}</strong>
+              <small>
+                {row.source} · {sourcePosition(row)}
+              </small>
+              <p className="tw-record-text">
+                <strong>{row.input}</strong>
+              </p>
               {preference ? (
                 <div className="tw-preference-pair tw-qa-pair">
                   <div>
@@ -1258,7 +1481,10 @@ export function Quality({ project, call, refresh }) {
                   </div>
                 </div>
               ) : (
-                <p>{previewText(row.target)}</p>
+                <p className="tw-record-text">{row.target}</p>
+              )}
+              {project.template === "sft" && (
+                <SftConversation messages={row.value?.messages} forQuality />
               )}
               <small>
                 {row.qa ? (row.qa.decision === "pass" ? "已记录通过" : "已记录返工") : "待复核"}
@@ -1267,7 +1493,8 @@ export function Quality({ project, call, refresh }) {
             <label className="tw-field">
               <span>质检备注</span>
               <input
-                value={notes[row.id] || ""}
+                value={notes[row.id] ?? row.qa?.reason ?? ""}
+                disabled={busy || row.status !== "approved"}
                 onChange={(event) => setNotes({ ...notes, [row.id]: event.target.value })}
               />
             </label>
@@ -1276,7 +1503,7 @@ export function Quality({ project, call, refresh }) {
                 type="button"
                 className="tw-button"
                 data-testid="training-qa-pass"
-                disabled={busy}
+                disabled={busy || row.status !== "approved"}
                 onClick={() => record(row, "pass")}
               >
                 <Check size={15} /> 通过
@@ -1284,7 +1511,8 @@ export function Quality({ project, call, refresh }) {
               <button
                 type="button"
                 className="tw-button"
-                disabled={busy}
+                data-testid="training-qa-fail"
+                disabled={busy || row.status !== "approved"}
                 onClick={() => record(row, "fail")}
               >
                 退回复核

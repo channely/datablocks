@@ -629,7 +629,78 @@ test.describe("training workbench", () => {
     expect(consoleErrors).toEqual([]);
   });
 
-  test("keeps all ShareGPT turns in review and export while blocking unsupported source roles", async ({
+  test("rejects stale SFT approval from another tab without losing either draft", async ({
+    page,
+    consoleErrors,
+  }) => {
+    await openWorkbench(page);
+    await createProject(page, "合成双标签复核");
+    await importText(page, "stale.csv", "user,assistant\n虚构申请流程,最初答案");
+    await training(page, "apply").click();
+    await training(page, "review").click();
+    await training(page, "row").click();
+    const stale = await page.context().newPage();
+    try {
+      await openWorkbench(stale);
+      await training(stale, "review").click();
+      await training(stale, "row").click();
+      await training(stale, "target").fill("旧标签页改稿");
+      await training(page, "target").fill("先通过的新稿");
+      await training(page, "target").press("Control+Enter");
+      await expect(training(page, "row")).toHaveCount(0);
+      await training(stale, "approve").click();
+      await expect(stale.getByRole("alert")).toContainText("记录已更新");
+      await expect(training(stale, "target")).toHaveValue("旧标签页改稿");
+      await page.reload();
+      await training(page, "review").click();
+      await training(page, "status-filter").selectOption("approved");
+      await training(page, "row").click();
+      await expect(training(page, "target")).toHaveValue("先通过的新稿");
+    } finally {
+      await stale.close();
+    }
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test("rejects stale QA samples and permits correcting a newly saved QA decision", async ({
+    page,
+    consoleErrors,
+  }) => {
+    await openWorkbench(page);
+    await createProject(page, "合成抽检更正");
+    await importText(page, "qa.csv", "user,assistant\n如何提交示例？,使用演示表单。");
+    await training(page, "apply").click();
+    await training(page, "review").click();
+    await training(page, "row").click();
+    await training(page, "approve").click();
+    await expect(training(page, "row")).toHaveCount(0);
+    await training(page, "quality").click();
+    await training(page, "qa-sample").click();
+    await expect(training(page, "qa-stats")).toContainText("种子 42");
+    const stale = await page.context().newPage();
+    try {
+      await openWorkbench(stale);
+      await training(stale, "quality").click();
+      await expect(training(stale, "qa-stats")).toContainText("种子 42");
+      await training(page, "qa-seed").fill("73");
+      await training(page, "qa-sample").click();
+      await expect(training(page, "qa-stats")).toContainText("种子 73");
+      await training(stale, "qa-pass").click();
+      await expect(stale.getByRole("alert")).toContainText("抽检样本已更新");
+    } finally {
+      await stale.close();
+    }
+    await training(page, "qa-pass").click();
+    await expect(training(page, "qa-stats")).toContainText("通过率 100%");
+    await training(page, "qa-fail").click();
+    await expect(training(page, "qa-stats")).toContainText("通过率 0%");
+    await expect(training(page, "qa-pass")).toBeDisabled();
+    await training(page, "review").click();
+    await expect(training(page, "row")).toHaveCount(1);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test("keeps all ShareGPT turns in review, QA and export while blocking unsupported source roles", async ({
     page,
     consoleErrors,
   }) => {
@@ -639,7 +710,7 @@ test.describe("training workbench", () => {
       { from: "human", value: "怎样创建虚构工单？" },
       { from: "gpt", value: "请先打开演示表单。" },
       { from: "human", value: "应该填写哪些示例字段？" },
-      { from: "gpt", value: "填写示例标题和说明。" },
+      { from: "gpt", value: "填写示例标题和说明。".repeat(60) + "长答结尾。" },
     ];
     const second = [
       { from: "human", value: "在哪里修改演示通知？" },
@@ -687,6 +758,13 @@ test.describe("training workbench", () => {
     await singleTurn.click();
     await training(page, "approve").click();
     await expect(singleTurn).toHaveCount(0);
+    await training(page, "quality").click();
+    await training(page, "qa-sample").click();
+    const toggles = training(page, "sft-conversation-toggle");
+    await expect(toggles).toHaveCount(2);
+    for (const toggle of await toggles.all()) await toggle.click();
+    await expect(transcript).toContainText([first[2].value]);
+    await expect(transcript).toContainText([first[4].value]);
     await training(page, "export").click();
     await training(page, "validation-percent").fill("0");
     const roles = { system: "system", human: "user", gpt: "assistant" };
@@ -745,6 +823,11 @@ test.describe("training workbench", () => {
     }
     await training(page, "apply").click();
     await training(page, "review").click();
+    const rubric = "优先选择能完成虚构操作、步骤准确的回答。";
+    await training(page, "rubric-toggle").click();
+    await training(page, "rubric-text").fill(rubric);
+    await training(page, "rubric-save").click();
+    await expect(training(page, "rubric-toggle")).toContainText("v2");
 
     const status = training(page, "status-filter");
     await status.selectOption("invalid");
@@ -773,6 +856,8 @@ test.describe("training workbench", () => {
     await expect(row(page, native.prompt)).toHaveCount(0);
 
     await training(page, "quality").click();
+    await training(page, "rubric-toggle").click();
+    await expect(training(page, "rubric")).toContainText(rubric);
     await training(page, "qa-sample").click();
     await expect(training(page, "qa-chosen")).toHaveCount(2);
     await expect(training(page, "qa-rejected")).toHaveCount(2);
@@ -796,6 +881,7 @@ test.describe("training workbench", () => {
     const manifest = asJson(await download(page, "manifest"));
     expect(manifest.project).toMatchObject({
       template: "preference",
+      rubricSha256: createHash("sha256").update(rubric).digest("hex"),
       mapping: { prompt: "prompt", chosen: "chosen", rejected: "rejected" },
     });
     expect(manifest.counts).toMatchObject({ imported: 3, approved: 2, invalid: 1, train: 2 });
@@ -960,6 +1046,9 @@ test.describe("training workbench", () => {
     await training(page, "approve").click();
     await training(page, "status-filter").selectOption("approved");
     await expect(row(page, "如何更新虚构记录？")).toHaveCount(1);
+    await row(page, "如何更新虚构记录？").click();
+    await expect(training(page, "ai-apply")).toBeDisabled();
+    await expect(training(page, "ai-suggestion")).toContainText("历史百炼建议");
     expect(consoleErrors).toEqual([]);
   });
 

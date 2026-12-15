@@ -4,6 +4,7 @@ import {
   MISSING_PREFERENCE_CHOSEN_ISSUE,
   MISSING_PREFERENCE_REJECTED_ISSUE,
   defaultMapping,
+  hasPipelineExclusion,
   hasUnsupportedSftToolMessages,
   hashString,
   processRow,
@@ -11,6 +12,131 @@ import {
 } from "./domain";
 
 const redactionCounts = (matches) => ({ email: 0, phone: 0, ipv4: 0, credentials: 0, ...matches });
+
+describe("ordered training pipeline operations", () => {
+  const clean = { type: "clean", trim: true, normalizeUnicode: true, normalizeNewlines: true };
+  const mask = { type: "mask", redactEmail: true };
+  const replace = { type: "replace", find: "a", replace: "aa" };
+  const recipe = (...operations) => ({ operations });
+  const filter = (match, text) => ({ type: "filter", match, text });
+
+  it("executes filters at their wired positions and retains the failed source for diagnosis", () => {
+    const source = Object.freeze({ user: "  cafe\u0301  ", assistant: "a" });
+    const starts = filter("startsWith", "caafé");
+    const accepted = processRow(source, { recipe: recipe(clean, replace, starts) });
+    expect(accepted.input).toBe("caafé");
+    expect(accepted.target).toBe("aa");
+    expect(accepted.value).toEqual(accepted.draft);
+    const excluded = processRow(source, { recipe: recipe(clean, starts, replace) });
+    expect(excluded.value).toBeNull();
+    expect(excluded.draft).toEqual(accepted.draft);
+    expect(hasPipelineExclusion(excluded.issues)).toBe(true);
+    expect(hasPipelineExclusion(accepted.issues)).toBe(false);
+    expect(processRow(source, { recipe: recipe() }).input).toBe(source.user);
+  });
+
+  it("filters only the last SFT user message, with mapped context and sequential masks", () => {
+    const source = { instruction: " 认证 ", input: " user@example.test ", output: "好的" };
+    const mapping = defaultMapping("sft", Object.keys(source));
+    const options = { mapping, recipe: recipe(clean, mask, filter("endsWith", "\n\n[邮箱]")) };
+    const row = processRow(source, options);
+    expect(row.input).toBe("认证\n\n[邮箱]");
+    expect(row.redactions.email).toBe(1);
+    expect(row.value).toBeTruthy();
+    const thread = {
+      conversations: [
+        { from: "human", value: "早期话题" },
+        { from: "gpt", value: "含有拒收词的答复" },
+        { from: "human", value: "本次话题" },
+        { from: "gpt", value: "最终答复" },
+      ],
+    };
+    const allowed = recipe(filter("excludes", "拒收词"), filter("includes", "本次"));
+    expect(processRow(thread, { recipe: allowed }).value).toBeTruthy();
+    expect(processRow(thread, { recipe: recipe(filter("includes", "早期")) }).value).toBeNull();
+  });
+
+  it("keeps literal replacement tokens and classification labels unchanged during review", () => {
+    const op = { type: "replace", find: ".*", replace: "$&$1" };
+    const options = {
+      template: "classification",
+      recipe: recipe(clean, op),
+      allowedLabels: [".*"],
+    };
+    const row = processRow({ text: " 订单 .* .* ", label: " .* " }, options);
+    expect(row.value).toEqual({ text: "订单 $&$1 $&$1", label: ".*" });
+    expect(validateValue(row.value, options, row.draft).value).toEqual(row.value);
+    const erased = { ...op, replace: "" };
+    expect(
+      processRow({ text: "a.*b", label: ".*" }, { ...options, recipe: recipe(erased) }).input,
+    ).toBe("ab");
+  });
+
+  it("applies rules to both preference branches without conflating mismatched prompts", () => {
+    const options = {
+      template: "preference",
+      recipe: recipe(clean, mask, replace, filter("includes", "[邮箱]")),
+    };
+    const source = { prompt: " p@example.test ", chosen: "a", rejected: "ab" };
+    const row = processRow(source, options);
+    expect(row.input).toBe("[邮箱]");
+    expect(row.target).toBe("aa");
+    expect(row.rejectedText).toBe("aab");
+    expect(validateValue(row.value, options, row.draft).value).toEqual(row.value);
+    const mismatch = processRow(
+      {
+        ...source,
+        rejected: [
+          { role: "user", content: "q@example.test" },
+          { role: "assistant", content: "ab" },
+        ],
+      },
+      options,
+    );
+    expect(mismatch.issues).toContain("对照分支的用户消息与偏好提示不一致。");
+  });
+
+  it("never replays transforms on unchanged drafts and masks new answers before approval", () => {
+    const options = { recipe: recipe(clean, filter("excludes", "aa"), mask, replace) };
+    const row = processRow({ user: "a", assistant: "a" }, options);
+    expect(row.value).toBeTruthy();
+    expect(validateValue(row.value, options, row.draft).value).toEqual(row.value);
+    const edited = structuredClone(row.draft);
+    edited.messages[1].content = "  a user@example.test ";
+    const review = validateValue(edited, options, row.draft);
+    expect(review.target).toBe("a [邮箱]");
+    expect(review.input).toBe("aa");
+    expect(review.value).toBeTruthy();
+  });
+
+  it("enforces outbound redaction even on an empty local pipeline", () => {
+    const options = { recipe: recipe() };
+    const row = processRow(
+      { user: "user@example.test 203.0.113.42", assistant: "13800138000 token api_key=demo" },
+      options,
+    );
+    const safe = validateValue(row.draft, { ...options, forceRedaction: true });
+    expect(safe.input).toBe("[邮箱] [IPv4]");
+    expect(safe.target).toBe("[手机号] token api_key=[凭据]");
+    expect(row.input).toContain("user@example.test");
+  });
+
+  it("rejects unknown operators, ambiguous empty terms, and unsafe replacement growth", () => {
+    for (const step of [
+      { type: "eval" },
+      { ...replace, find: "" },
+      filter("__proto__", "x"),
+      filter("includes", ""),
+    ]) {
+      expect(() => processRow({}, { recipe: recipe(step) })).toThrow("管线");
+    }
+    const grow = { type: "replace", find: "a", replace: "x".repeat(1024) };
+    const row = processRow({ user: "a".repeat(1026), assistant: "a" }, { recipe: recipe(grow) });
+    expect(row.value).toBeNull();
+    expect(hasPipelineExclusion(row.issues)).toBe(true);
+    expect(row.target).toBe("a");
+  });
+});
 
 describe("training field mapping", () => {
   it("detects aliases while retaining the exact source names", () => {

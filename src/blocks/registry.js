@@ -3,6 +3,7 @@
  * data. `input`/`output` list accepted TYPES; `null` means the block has no handle on that side.
  * Keep `type` values stable because they are persisted in saved flows.
  */
+import { supportsBlock } from "../lib/blockPolicy";
 import { TYPES } from "../lib/types";
 import { File, Paste, Request, Spreadsheet, ExampleData } from "./inputBlocks";
 import {
@@ -27,6 +28,7 @@ import {
   TopoToGeo,
 } from "./geoBlocks";
 import { Stats, Markdown, Export } from "./miscBlocks";
+import TrainingOutput from "./trainingBlock";
 
 export const GROUPS = [
   { key: "input", label: "Input", icon: "input" },
@@ -338,7 +340,15 @@ const definitions = [
     output: null,
     data: { label: "Export", group: "misc" },
   },
-];
+  {
+    type: "training",
+    component: TrainingOutput,
+    description: "Send rows to the training workbench or download JSONL. 训练数据交接。",
+    input: [TYPES.DATASET],
+    output: null,
+    data: { label: "Training", group: "misc" },
+  },
+].filter(({ type }) => supportsBlock(type));
 
 export const BLOCKS = definitions;
 

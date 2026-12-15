@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, Gauge, Radio, ShieldCheck, Sparkles } from "lucide-react";
+import { API, postGateway } from "./gateway";
 
-const API = `${import.meta.env.BASE_URL}api/bailian`;
 const MAX_JOB_ROWS = 200;
 const DEFAULT_JOB_ROWS = 20;
 const encoder = new TextEncoder();
@@ -46,34 +46,6 @@ const canPrice = (...rates) =>
   rates.every((rate) => rate !== "" && Number.isFinite(Number(rate)) && Number(rate) >= 0);
 const costFor = (input, output, inputRate, outputRate) =>
   (input * Number(inputRate) + output * Number(outputRate)) / 1_000_000;
-
-async function postGateway(route, payload, token, signal) {
-  let response;
-  try {
-    response = await fetch(`${API}/${route}`, {
-      method: "POST",
-      credentials: "same-origin",
-      redirect: "error",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(payload),
-      signal,
-    });
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    throw new Error("连接百炼网关失败，请检查当前访问地址后重试。", { cause: error });
-  }
-
-  const data = await response.json().catch(() => null);
-  if (!response.ok || !data || data.error) {
-    throw Object.assign(new Error(data?.error?.message || "百炼网关返回了无效响应。"), {
-      code: data?.error?.code,
-    });
-  }
-  return data;
-}
 
 function waitForRetry(signal) {
   return new Promise((resolve) => {
@@ -196,7 +168,46 @@ function remaining(job) {
     .map(([id]) => id);
 }
 
-export default function AiPanel({ project, call, refresh, onReview, gateway, active = true }) {
+function BatchPreview({ batches }) {
+  const [index, setIndex] = useState(0);
+  const shown = Math.min(index, batches.length - 1);
+  const { payload } = batches[shown];
+  return (
+    <details className="tw-details" data-testid="training-ai-batches">
+      <summary data-testid="training-ai-batches-toggle">
+        查看全部请求内容（{batches.length} 批）
+      </summary>
+      <div className="tw-stack">
+        <label className="tw-field">
+          <span>发送批次</span>
+          <select value={shown} onChange={(event) => setIndex(Number(event.target.value))}>
+            {batches.map(({ payload }, number) => (
+              <option key={payload.rows[0].id} value={number}>
+                第 {number + 1} 批 · {payload.rows.length} 条
+              </option>
+            ))}
+          </select>
+        </label>
+        <textarea
+          value={JSON.stringify(payload, null, 2)}
+          rows={12}
+          aria-label="批次完整发送内容"
+          readOnly
+        />
+      </div>
+    </details>
+  );
+}
+
+export default function AiPanel({
+  project,
+  call,
+  refresh,
+  onReview,
+  gateway,
+  active = true,
+  defaults,
+}) {
   const projectId = project.id;
   const ready = Boolean(project.recipeVersion && !project.dirty);
   const sft = project.template === "sft";
@@ -205,7 +216,10 @@ export default function AiPanel({ project, call, refresh, onReview, gateway, act
   const [token, setToken] = useState(gatewayTokenInPage);
   const [rubricEdit, setRubricEdit] = useState(null);
   const [labelsEdit, setLabelsEdit] = useState(null);
-  const [limitInput, setLimitInput] = useState(String(DEFAULT_JOB_ROWS));
+  const defaultLimit = asCount(defaults?.limit);
+  const [range, setRange] = useState(null);
+  const limitInput = range?.base === defaultLimit ? range.input : String(defaultLimit);
+  const setLimitInput = (input) => setRange({ base: defaultLimit, input });
   const [afterInput, setAfterInput] = useState("0");
   const [includeContext, setIncludeContext] = useState(false);
   const [includeTarget, setIncludeTarget] = useState(false);
@@ -710,6 +724,7 @@ export default function AiPanel({ project, call, refresh, onReview, gateway, act
           <div className="tw-field">
             <span>第一条发送预览 · 记录 {firstSample.id}</span>
             <textarea readOnly rows={4} value={firstSample.text} aria-label="第一条发送预览" />
+            <BatchPreview batches={plan.batches} />
           </div>
         )}
         {ready && !currentSelection && !busy && !selectionError && (

@@ -37,6 +37,7 @@
     "e2e": "playwright test",
     "e2e:ui": "playwright test --ui",
     "check:lockfile": "node scripts/check-lockfile.mjs",
+    "build:sites": "node scripts/build-sites.mjs",
     "build:training": "vite build --mode training --outDir dist/training-release",
     "serve:training": "node server/training.mjs",
     "test:training-server": "node --test server/*.test.mjs"

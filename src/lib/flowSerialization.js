@@ -21,6 +21,7 @@
  * Older documents are still read: version 1 stored `current: { data, type }` inline, and files
  * produced by the reference demo use the `{ elements, x, y, zoom }` shape with raw values.
  */
+import { supportsBlock } from "./blockPolicy";
 import cloneDeep from "lodash-es/cloneDeep";
 import dataStore from "./dataStore";
 
@@ -170,6 +171,10 @@ export const validateFlow = (flow) => {
       if (!element.id || !element.type || !element.data) {
         throw new Error("A node is missing `id`, `type`, or `data`.");
       }
+      if (!supportsBlock(element.type))
+        throw new Error(
+          "This flow uses a script or network block unavailable on the private Site.",
+        );
       if (nodeIds.has(element.id)) {
         throw new Error(`Duplicate node id "${element.id}".`);
       }

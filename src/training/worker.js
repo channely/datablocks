@@ -5,6 +5,7 @@ import {
   MISSING_PREFERENCE_CHOSEN_ISSUE,
   MISSING_PREFERENCE_REJECTED_ISSUE,
   defaultMapping,
+  hasPipelineExclusion,
   hasUnsupportedSftToolMessages,
   hashString,
   processRow,
@@ -40,6 +41,8 @@ const EMPTY_COUNTS = Object.fromEntries(STATUS.map((status) => [status, 0]));
 const now = () => new Date().toISOString();
 const makeId = () => crypto.randomUUID();
 const encoder = new TextEncoder();
+// Coordinate independent engines in the same realm as well as browser tabs (Web Locks).
+const projectQueues = new Map();
 
 function issue(code, message) {
   return Object.assign(new Error(message), { code });
@@ -53,6 +56,31 @@ function requireProject(project) {
 function requireCurrent(project) {
   if (!project.recipeVersion || project.dirty) {
     throw issue("stale_recipe", "请先运行当前清洗配方。");
+  }
+  if (!project.lastRun && project.imports.some(incompleteSource)) {
+    throw issue("stale_recipe", "存在未完整导入的来源，请重新清洗以隔离这些记录。");
+  }
+}
+
+function incompleteSource(source) {
+  return source.accepted > 0 && source.status !== "complete";
+}
+
+function requireSnapshot(project, expectedSnapshot) {
+  if (expectedSnapshot !== undefined && project?.snapshot !== expectedSnapshot) {
+    throw issue("stale_project", "项目已更新，请刷新后再运行。");
+  }
+}
+
+function requireSample(project, expectedSampledAt, ordinal) {
+  if (expectedSampledAt === undefined) return;
+  const sample = project.qaSample;
+  if (
+    !sample ||
+    sample.sampledAt !== expectedSampledAt ||
+    (ordinal !== undefined && !sample.sampled.some((item) => item.ordinal === ordinal))
+  ) {
+    throw issue("stale_sample", "抽检样本已更新，请刷新后再复核。");
   }
 }
 
@@ -147,6 +175,7 @@ function readableRow(row) {
     splitGroup: _splitGroup,
     groupHash: _groupHash,
     invalidContextInputHash: _invalidContextInputHash,
+    conflictKey: _conflictKey,
     projectId: _projectId,
     ...rest
   } = row;
@@ -321,6 +350,94 @@ function derive(raw, recipeSettings, version) {
   };
 }
 
+function assignDuplicateStatus(row, entry) {
+  if (!entry) return;
+  if (entry.variants) {
+    // The alternatives that the reviewer saw must still be the same on rerun.
+    entry.conflictKey ??= digestText([...entry.variants.keys()].sort().join(","));
+    row.conflictKey = entry.conflictKey;
+  } else if (!row.value && entry.output) {
+    // A manually completed, originally empty answer can gain a competing answer.
+    row.conflictKey = entry.output;
+  }
+  if (!row.value) return;
+  const canonical = entry.variants?.get(row.outputHash) ?? entry.canonical;
+  if (canonical !== row.ordinal) {
+    row.status = "duplicate";
+    row.duplicateOf = canonical;
+    row.issues.push("已保留相同输入与标注的首条记录。");
+  } else if (entry.variants) {
+    row.status = "conflict";
+    row.issues.push("相同输入存在不同标注，需要人工确认。");
+  }
+}
+
+function changedReviewReason(previous, row, project, options, original) {
+  if (row.quarantined) return "来源未完整导入。";
+  if (previous.quarantined) return "来源已完整导入，请重新核对。";
+  if (previous.review?.rubricVersion !== project.rubricVersion) return "标注指南或允许标签已变更。";
+  if (previous.conflictKey !== row.conflictKey || previous.duplicateOf !== row.duplicateOf) {
+    return "重复或冲突候选已变更。";
+  }
+  if (hasUnsupportedSftToolMessages(row.issues) || hasPipelineExclusion(row.issues)) {
+    return "原始记录未通过当前校验。";
+  }
+  if (!original) return "";
+
+  // Compare the two derivations from the same immutable source, not a human edit
+  // with the unedited answer. Also recheck edits against newly enabled masks.
+  const before = processRow(original, settings(project));
+  if (
+    JSON.stringify(before.draft) !== JSON.stringify(row.draft) ||
+    Boolean(before.value) !== Boolean(row.value)
+  ) {
+    return "字段映射或清洗结果已变更。";
+  }
+  const rechecked = validateValue(previous.draft, options, {});
+  if (
+    (previous.status === "approved" && !rechecked.value) ||
+    JSON.stringify(rechecked.draft) !== JSON.stringify(previous.draft)
+  ) {
+    return "人工修订需要按新规则复核。";
+  }
+  return "";
+}
+
+function retainedSample(project, run) {
+  const sample = project.qaSample;
+  const rule = run?.quality;
+  if (!sample || !rule || JSON.stringify(rule) === JSON.stringify(project.pipelineRun?.quality))
+    return sample;
+  if (["seed", "limit", "stratify"].some((key) => rule[key] !== sample[key])) return undefined;
+  return sample;
+}
+
+function carryReview(previous, row, project, options, original, metrics) {
+  if (!previous || previous.ordinal !== row.ordinal) return row;
+  if (previous.previousReview) row.previousReview = previous.previousReview;
+  if (!previous.review) return row;
+  const reason = changedReviewReason(previous, row, project, options, original);
+  if (reason) {
+    row.previousReview = {
+      version: previous.version,
+      review: previous.review,
+      qa: previous.qa,
+      draft: previous.draft,
+      reason,
+    };
+    metrics.needsReview += 1;
+    return row;
+  }
+  metrics.preserved += 1;
+  return {
+    ...previous,
+    version: row.version,
+    groupHash: row.groupHash,
+    splitGroup: row.splitGroup,
+    redactions: row.redactions,
+  };
+}
+
 function nextImport({ file, digest, format }) {
   return {
     id: makeId(),
@@ -381,42 +498,44 @@ function normalizeLabels(labels) {
 
 export function createTrainingEngine({ database } = {}) {
   let opening;
-  const active = new Map();
   const activeAiJobs = new Map();
   const exportSessions = new Map();
   const getDb = () => (opening ??= openTrainingDb(database));
+  const projectLock = (id) => `datablocks-training:${database ?? "default"}:${id}`;
 
   async function load(projectId) {
     return requireProject(await getRecord(await getDb(), "projects", projectId));
   }
 
   async function withProject(projectId, action) {
-    const queued = active.get(projectId) ?? Promise.resolve();
+    const key = projectLock(projectId);
+    const queued = projectQueues.get(key) ?? Promise.resolve();
     const pending = queued
       .catch(() => {})
       .then(async () => {
         if (globalThis.navigator?.locks) {
-          return await navigator.locks.request(
-            `datablocks-training:${database ?? "default"}:${projectId}`,
-            { ifAvailable: true },
-            (lock) => {
-              if (!lock) throw issue("project_busy", "请等待其他标签页完成项目操作。");
-              return action();
-            },
-          );
+          return await navigator.locks.request(key, { ifAvailable: true }, (lock) => {
+            if (!lock) throw issue("project_busy", "请等待其他标签页完成项目操作。");
+            return action();
+          });
         }
         return await action();
       });
-    active.set(projectId, pending);
+    projectQueues.set(key, pending);
     try {
       return await pending;
     } finally {
-      if (active.get(projectId) === pending) active.delete(projectId);
+      if (projectQueues.get(key) === pending) projectQueues.delete(key);
     }
   }
 
-  async function storeProject(project) {
-    await writeRecords(await getDb(), "projects", [project]);
+  async function storeProject(project, expectedSnapshot) {
+    await transact(await getDb(), ["projects"], "readwrite", async ({ projects }) => {
+      if (expectedSnapshot !== undefined) {
+        requireSnapshot(await requestResult(projects.get(project.id)), expectedSnapshot);
+      }
+      projects.put(project);
+    });
     return publicProject(project);
   }
 
@@ -554,7 +673,7 @@ export function createTrainingEngine({ database } = {}) {
         }
         checkAbort(signal);
         imported = { ...imported, status: "complete", finishedAt: now() };
-        project = withImport(project, imported);
+        project = withImport(project, imported, { dirty: project.dirty || imported.accepted > 0 });
         await storeProject(project);
         const { digest: _digest, ...summary } = imported;
         return { project: publicProject(project), import: summary };
@@ -582,26 +701,54 @@ export function createTrainingEngine({ database } = {}) {
     return { rows, examined: rows.length, options };
   }
 
-  async function applyRecipe({ projectId, mapping, recipe }, { signal, progress }) {
+  async function applyRecipe(
+    { projectId, mapping, recipe, expectedSnapshot, pipelineRun },
+    { signal, progress },
+  ) {
     return withProject(projectId, async () => {
       const db = await getDb();
       const project = await load(projectId);
+      requireSnapshot(project, expectedSnapshot);
       if (!project.rawCount) throw issue("empty_project", "请先导入有效的数据记录。");
       const version = project.recipeVersion + 1;
       const prefix = [projectId, version];
       const options = settings(project, { mapping, recipe });
+      const sameRecipe = JSON.stringify(options) === JSON.stringify(settings(project));
+      const run = pipelineRun ?? (sameRecipe ? project.pipelineRun : undefined);
+      const sample = retainedSample(project, run);
+      const quarantinedSources = new Set(
+        project.imports.filter(incompleteSource).map(({ id }) => id),
+      );
+      if (sameRecipe && !project.dirty && project.lastRun) {
+        if (JSON.stringify(run) === JSON.stringify(project.pipelineRun))
+          return publicProject(project);
+        return storeProject(
+          update(project, { pipelineRun: run, qaSample: sample }),
+          project.snapshot,
+        );
+      }
       const signatures = new Map();
       const groups = groupLinks();
       const counts = { ...EMPTY_COUNTS };
+      const quality = { ...QA_EMPTY, reworked: project.quality.reworked };
+      const metrics = { preserved: 0, needsReview: 0, quarantined: 0 };
       const profile = createTextProfile();
       let processed = 0;
+      const started = performance.now();
       await deletePrefix(db, "processed", prefix);
       try {
         for await (const raw of scan(db, "raw", { prefix: [projectId] })) {
           checkAbort(signal);
           const rows = raw.map((row) => derive(row, options, version));
-          for (const row of rows) {
-            addToTextProfile(profile, row, project.template);
+          for (const [index, row] of rows.entries()) {
+            if (quarantinedSources.has(raw[index].importId)) {
+              row.quarantined = true;
+              row.status = "invalid";
+              row.value = null;
+              row.issues.push("来源未完整导入，已隔离。请续导或重新导入完整文件。");
+              metrics.quarantined += 1;
+              continue;
+            }
             if (!row.inputHash) continue;
             const entry = signatures.get(row.inputHash);
             if (!entry) {
@@ -630,23 +777,38 @@ export function createTrainingEngine({ database } = {}) {
           progress({ phase: "clean", processed, total: project.rawCount, message: "规范化和校验" });
         }
 
+        const cleaned = performance.now();
         processed = 0;
         for await (const rows of scan(db, "processed", { prefix })) {
           checkAbort(signal);
-          for (const row of rows) {
-            const entry = signatures.get(row.inputHash);
+          // Raw and processed rows share stable, append-only ordinals, including
+          // gaps left by rejected input. Read only one matching page at a time.
+          const range = { after: rows[0].ordinal - 1, limit: rows.length };
+          const prior = project.recipeVersion
+            ? await readRecords(db, "processed", {
+                prefix: [projectId, project.recipeVersion],
+                ...range,
+              })
+            : [];
+          const originals =
+            !sameRecipe && prior.some((row) => row.review)
+              ? await readRecords(db, "raw", { prefix: [projectId], ...range })
+              : [];
+          for (const [index, row] of rows.entries()) {
             row.splitGroup = groups.find(row.groupHash);
-            if (entry && row.value) {
-              const canonical = entry.variants?.get(row.outputHash) ?? entry.canonical;
-              if (canonical !== row.ordinal) {
-                row.status = "duplicate";
-                row.issues = [...row.issues, "已保留相同输入与标注的首条记录。"];
-              } else if (entry.variants) {
-                row.status = "conflict";
-                row.issues = [...row.issues, "相同输入存在不同标注，需要人工确认。"];
-              }
-            }
-            counts[row.status] += 1;
+            assignDuplicateStatus(row, signatures.get(row.inputHash));
+            const result = carryReview(
+              prior[index],
+              row,
+              project,
+              options,
+              originals[index]?.original,
+              metrics,
+            );
+            rows[index] = result;
+            if (result.qa) quality[result.qa.decision] += 1;
+            counts[result.status] += 1;
+            addToTextProfile(profile, result, project.template);
           }
           await writeRecords(db, "processed", rows);
           processed += rows.length;
@@ -658,6 +820,13 @@ export function createTrainingEngine({ database } = {}) {
           });
         }
         checkAbort(signal);
+        const lastRun = {
+          ...metrics,
+          processed,
+          cleanMs: Math.round(cleaned - started),
+          deduplicateMs: Math.round(performance.now() - cleaned),
+          at: now(),
+        };
         const history = {
           version,
           mapping: options.mapping,
@@ -673,15 +842,20 @@ export function createTrainingEngine({ database } = {}) {
           mapping: options.mapping,
           recipe: options.recipe,
           recipeHistory: [...project.recipeHistory.slice(-19), history],
-          quality: { ...QA_EMPTY },
-          qaSample: undefined,
+          lastRun,
+          pipelineRun: run,
+          quality,
+          qaSample:
+            sample && !metrics.needsReview && counts.approved === project.counts.approved
+              ? { ...sample, version }
+              : undefined,
           counts,
           profile: {
             ...profile,
             labels: Object.fromEntries(profile.labels),
           },
         });
-        const result = await storeProject(next);
+        const result = await storeProject(next, project.snapshot);
         // Only one full processed revision is retained. The old recipe metadata stays available.
         for (const previous of project.recipeHistory) {
           await deletePrefix(db, "processed", [projectId, previous.version]).catch(() => {});
@@ -842,7 +1016,8 @@ export function createTrainingEngine({ database } = {}) {
       ) {
         throw issue("stale_row", "记录已更新，请刷新后再审核。");
       }
-      const parsed = value === undefined ? null : validateValue(value, settings(project));
+      const parsed =
+        value === undefined ? null : validateValue(value, settings(project), row.draft);
       const nextDraft = parsed ? parsed.draft : row.draft;
       const inputHash = parsed
         ? parsed.inputKey
@@ -854,14 +1029,17 @@ export function createTrainingEngine({ database } = {}) {
         row.issues.includes(INVALID_SFT_CONTEXT_ISSUE) &&
         !(parsed?.value && inputHash !== invalidContextInputHash);
       // Plain-text drafts omit tool metadata, so a source issue cannot be resolved by editing a draft.
-      const unsupportedTools = hasUnsupportedSftToolMessages(row.issues);
+      const blockedSource =
+        row.quarantined ||
+        hasUnsupportedSftToolMessages(row.issues) ||
+        hasPipelineExclusion(row.issues);
       let issues = parsed?.issues ?? row.issues;
-      if (unsupportedTools && parsed) issues = [...new Set([...row.issues, ...issues])];
+      if (blockedSource && parsed) issues = [...new Set([...row.issues, ...issues])];
       if (unresolvedContext && !issues.includes(INVALID_SFT_CONTEXT_ISSUE)) {
         issues = [...issues, INVALID_SFT_CONTEXT_ISSUE];
       }
       const draftValue = parsed ? parsed.value : row.value;
-      const nextValue = unresolvedContext || unsupportedTools ? null : draftValue;
+      const nextValue = unresolvedContext || blockedSource ? null : draftValue;
       if (decision === "approved" && !nextValue) {
         throw issue("row_invalid", issues.join(" ") || "请修复这条记录。");
       }
@@ -899,8 +1077,15 @@ export function createTrainingEngine({ database } = {}) {
         quality.fail -= 1;
         if (decision === "approved") quality.reworked += 1;
       }
-      const updated = update(project, { counts, quality });
+      const invalidateSample =
+        row.status === "approved" || decision === "approved" || row.qa?.decision === "fail";
+      const updated = update(project, {
+        counts,
+        quality,
+        qaSample: invalidateSample ? undefined : project.qaSample,
+      });
       await transact(db, ["processed", "projects"], "readwrite", async (stores) => {
+        requireSnapshot(await requestResult(stores.projects.get(projectId)), project.snapshot);
         if (decision === "approved") {
           const duplicates = stores.processed.index("input");
           const prefix = [projectId, project.recipeVersion, inputHash];
@@ -977,7 +1162,10 @@ export function createTrainingEngine({ database } = {}) {
       sampled,
       strata: sortedStrata.map(([name]) => ({ name, ...statistics[name] })),
       version: project.recipeVersion,
-      sampledAt: now(),
+      // The sample timestamp also serves as the optimistic token for another tab.
+      sampledAt: new Date(
+        Math.max(Date.now(), (Date.parse(project.qaSample?.sampledAt) || 0) + 1),
+      ).toISOString(),
     };
   }
 
@@ -1012,19 +1200,25 @@ export function createTrainingEngine({ database } = {}) {
     };
   }
 
-  async function getSample({ projectId, seed = 42, limit, stratify }, { signal }) {
+  async function getSample(
+    { projectId, seed = 42, limit, stratify, expectedSampledAt },
+    { signal },
+  ) {
     return withProject(projectId, async () => {
       const db = await getDb();
       let project = await load(projectId);
       requireCurrent(project);
+      requireSample(project, expectedSampledAt);
       const count = asCount(limit, 20, ROW_LIMIT);
       const grouping =
         stratify === "label" || (stratify !== "source" && project.template === "classification")
           ? "label"
           : "source";
       let sample = project.qaSample;
+      let rows;
       if (
         !sample ||
+        sample.pass === undefined ||
         sample.version !== project.recipeVersion ||
         sample.seed !== seed ||
         sample.limit !== count ||
@@ -1032,10 +1226,13 @@ export function createTrainingEngine({ database } = {}) {
         (!sample.sampled.length && project.counts.approved > 0)
       ) {
         sample = await generateSample(db, project, seed, count, grouping, signal);
-        project = update(project, { qaSample: sample });
-        await storeProject(project);
+        rows = await getSampleRows(db, project, sample);
+        sample.pass = rows.filter((row) => row?.qa?.decision === "pass").length;
+        const next = update(project, { qaSample: sample });
+        await storeProject(next, project.snapshot);
+        project = next;
       }
-      const rows = await getSampleRows(db, project, sample);
+      rows ??= await getSampleRows(db, project, sample);
       return {
         rows: await hydrate(db, project, rows.filter(Boolean)),
         ...summarizeSample(sample, rows),
@@ -1043,13 +1240,22 @@ export function createTrainingEngine({ database } = {}) {
     });
   }
 
-  async function recordQa({ projectId, rowId, decision, reason = "", revision, version }) {
+  async function recordQa({
+    projectId,
+    rowId,
+    decision,
+    reason = "",
+    revision,
+    version,
+    expectedSampledAt,
+  }) {
     if (decision !== "pass" && decision !== "fail") throw issue("invalid_qa", "抽检结论无效。");
     return withProject(projectId, async () => {
       const project = await load(projectId);
       requireCurrent(project);
       const db = await getDb();
       const ordinal = asOrdinal(rowId);
+      requireSample(project, expectedSampledAt, ordinal);
       const key = [projectId, project.recipeVersion, ordinal];
       const row = await getRecord(db, "processed", key);
       if (!row || row.status !== "approved") {
@@ -1074,9 +1280,22 @@ export function createTrainingEngine({ database } = {}) {
         counts.approved -= 1;
         counts.pending += 1;
       }
-      const next = { ...row, qa, status: decision === "fail" ? "pending" : "approved" };
-      const updated = update(project, { quality, counts });
-      await transact(db, ["processed", "projects"], "readwrite", (stores) => {
+      const next = {
+        ...row,
+        qa,
+        revision: row.revision + 1,
+        status: decision === "fail" ? "pending" : "approved",
+      };
+      const qaSample = project.qaSample;
+      if (
+        qaSample?.pass !== undefined &&
+        qaSample.sampled.some((item) => item.ordinal === ordinal)
+      ) {
+        qaSample.pass += Number(decision === "pass") - Number(row.qa?.decision === "pass");
+      }
+      const updated = update(project, { quality, counts, qaSample });
+      await transact(db, ["processed", "projects"], "readwrite", async (stores) => {
+        requireSnapshot(await requestResult(stores.projects.get(projectId)), project.snapshot);
         stores.processed.put(next);
         stores.projects.put(updated);
       });
@@ -1140,21 +1359,13 @@ export function createTrainingEngine({ database } = {}) {
     requireCurrent(project);
     const count = asCount(limit, 20, ROW_LIMIT);
     const { rows } = selection;
-    const options = settings(project);
-    const safeOptions = {
-      ...options,
-      recipe: {
-        ...options.recipe,
-        redactEmail: true,
-        redactPhone: true,
-        redactIpv4: true,
-        redactCredentials: true,
-      },
-    };
+    const safeOptions = { ...settings(project), forceRedaction: true };
     function select(row) {
       if (
         !row ||
         ["approved", "rejected", "duplicate"].includes(row.status) ||
+        row.quarantined ||
+        hasPipelineExclusion(row.issues) ||
         row.issues.includes(INVALID_SFT_CONTEXT_ISSUE) ||
         hasUnsupportedSftToolMessages(row.issues)
       ) {
@@ -1388,7 +1599,7 @@ export function createTrainingEngine({ database } = {}) {
     { projectId, seed = 42, validationPercent = 10, holdoutFile },
     { signal },
   ) {
-    await active.get(projectId)?.catch(() => {});
+    await projectQueues.get(projectLock(projectId))?.catch(() => {});
     const db = await getDb();
     const project = await load(projectId);
     const isolateSft = project.template === "sft";
@@ -1422,6 +1633,19 @@ export function createTrainingEngine({ database } = {}) {
       holdout,
     );
     checkAbort(signal);
+    const sample = project.qaSample?.pass === undefined ? undefined : project.qaSample;
+    const sampledRows = sample ? await getSampleRows(db, project, sample) : [];
+    const minPass = project.pipelineRun?.quality?.minPass ?? 0;
+    const deliveryPass = sampledRows.filter(
+      (row) =>
+        row?.status === "approved" && row.qa?.decision === "pass" && !excluded?.has(row.ordinal),
+    ).length;
+    if (deliveryPass < minPass) {
+      throw issue(
+        "qa_required",
+        `当前交付范围内抽检通过 ${deliveryPass} 条，管线要求至少通过 ${minPass} 条。请先完成抽样质检。`,
+      );
+    }
     let train = 0;
     let validation = 0;
     for (const [group, count] of counts) {
@@ -1452,8 +1676,6 @@ export function createTrainingEngine({ database } = {}) {
       resolveGroup,
       excluded,
     });
-    const sample = project.qaSample;
-    const sampledRows = sample ? await getSampleRows(db, project, sample) : [];
     return {
       snapshot,
       project: publicProject(project),
@@ -1467,6 +1689,7 @@ export function createTrainingEngine({ database } = {}) {
       },
       quality: {
         ...project.quality,
+        deliveryPass,
         sample: sample ? summarizeSample(sample, sampledRows) : undefined,
       },
       ...(holdout ? { holdout: { ...holdout.summary, excludedRows: excluded.size } } : {}),

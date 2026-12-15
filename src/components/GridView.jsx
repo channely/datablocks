@@ -11,6 +11,18 @@ import { ChevronDownIcon, ChevronUpIcon } from "./icons";
 
 const CELL_BORDER = "#333154";
 
+// A dataset can include structured cells such as SFT messages. React cannot
+// render the role/content objects directly. Only format the visible cells.
+function cellText(value) {
+  if (value === null || value === undefined) return "";
+  if (typeof value !== "object") return String(value);
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return "[unserializable value]";
+  }
+}
+
 const GridView = memo(({ data = [], dataId }) => {
   // Column scans are cached per dataset (see getColumns), so deriving them here is cheap.
   const columns = useMemo(() => getColumns(data), [data]);
@@ -95,7 +107,7 @@ const GridView = memo(({ data = [], dataId }) => {
       }
       return (
         <div key={key} className="flex items-center px-1" style={cellStyle}>
-          {value}
+          {cellText(value)}
         </div>
       );
     },

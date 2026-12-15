@@ -38,9 +38,13 @@ export default function ExportPanel({
   refresh,
   holdoutFile = null,
   onHoldoutChange,
+  defaults,
+  onQuality,
 }) {
-  const [seed, setSeed] = useState("42");
-  const [percent, setPercent] = useState("10");
+  const pipeline = project.pipelineRun;
+  const initial = defaults ?? pipeline?.split;
+  const [seed, setSeed] = useState(String(initial?.seed ?? 42));
+  const [percent, setPercent] = useState(String(initial?.validationPercent ?? 10));
   const [sharded, setSharded] = useState(false);
   const [batch, setBatch] = useState(null);
   const [operation, setOperation] = useState(null);
@@ -48,10 +52,13 @@ export default function ExportPanel({
   const activeRef = useRef(null);
   const projectId = project.id;
   const settings = {
-    seed: integer(seed, 42, 0, Number.MAX_SAFE_INTEGER),
-    validationPercent: integer(percent, 10, 0, 99),
+    seed: integer(seed, initial?.seed ?? 42, 0, Number.MAX_SAFE_INTEGER),
+    validationPercent: integer(percent, initial?.validationPercent ?? 10, 0, 99),
   };
   const ready = !project.dirty && project.recipeVersion > 0 && project.counts.approved > 0;
+  const minimumPass = pipeline?.quality?.minPass ?? 0;
+  const pass = project.qaSample?.pass ?? 0;
+  const missingPass = Math.max(0, minimumPass - pass);
   const directAvailable = typeof window.showSaveFilePicker === "function";
   const visible =
     batch?.info.project.id === projectId &&
@@ -69,9 +76,10 @@ export default function ExportPanel({
   const emptyAfterHoldout = Boolean(
     holdout && !visible.info.split.train && !visible.info.split.validation,
   );
-  const canDownload = ready && !holdoutError && !emptyAfterHoldout && !operation;
+  const canDownload = ready && !missingPass && !holdoutError && !emptyAfterHoldout && !operation;
   const manifestReady =
-    visible &&
+    visible?.info.snapshot &&
+    !missingPass &&
     !holdoutError &&
     SPLITS.every(({ key }) => visible.info.split[key] === 0 || visible.results[key]?.next === null);
 
@@ -133,7 +141,7 @@ export default function ExportPanel({
         setBatch(null);
       } else {
         setNotice(error.message);
-        if (error.code === "stale_export" || error.code === "stale_recipe") {
+        if (["stale_export", "stale_recipe", "qa_required"].includes(error.code)) {
           setBatch((previous) =>
             previous ? { ...previous, info: { ...previous.info, snapshot: null } } : null,
           );
@@ -207,9 +215,34 @@ export default function ExportPanel({
       )}
       <p>
         {ready
-          ? `${formatCount(project.counts.approved)} 条记录${holdoutFile ? "已审核通过" : "可交付"} · 清洗版本 ${project.recipeVersion}`
+          ? `${formatCount(project.counts.approved)} 条记录${holdoutFile || missingPass ? "已审核通过" : "可交付"} · 清洗版本 ${project.recipeVersion}`
           : "请运行当前清洗配方并审核通过至少一条记录。"}
       </p>
+      {pipeline && (
+        <div className="tw-toolbar" data-testid="training-delivery-pipeline">
+          <span className="tw-chip">
+            {pipeline.name} · v{pipeline.version}
+          </span>
+          {minimumPass > 0 && (
+            <span className="tw-subtle">
+              本批抽检合格 {formatCount(pass)} 条 · 交付至少需要 {formatCount(minimumPass)} 条
+            </span>
+          )}
+        </div>
+      )}
+      {ready && missingPass > 0 && (
+        <div className="tw-alert" role="status" data-testid="training-delivery-blocked">
+          <span>
+            还需 {formatCount(missingPass)} 条抽检合格记录。
+            {project.counts.approved < minimumPass && "请先补充审核通过的记录。"}
+          </span>
+          {onQuality && (
+            <button type="button" className="tw-button" onClick={onQuality}>
+              前往抽检
+            </button>
+          )}
+        </div>
+      )}
       <div className="tw-grid">
         <label className="tw-field">
           切分种子
@@ -266,7 +299,9 @@ export default function ExportPanel({
               type="button"
               className="tw-button"
               data-testid="training-holdout-preview"
-              disabled={!ready || !holdoutFile || Boolean(holdoutError || operation)}
+              disabled={
+                !ready || Boolean(missingPass) || !holdoutFile || Boolean(holdoutError || operation)
+              }
               onClick={() => runOperation("外部评测集", prepareExport, true)}
             >
               核对重合
